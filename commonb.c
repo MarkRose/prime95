@@ -412,7 +412,7 @@ void SetPriority (
 #endif
 	char	logical_CPU_string[255];
 	char	logical_CPU_substring[255];
-	char	buf[255];
+	char	buf[400];		/* Large enough for a message prefix plus a full logical_CPU_string */
 
 /* Call OS-specific routine to set the priority */
 
@@ -3794,7 +3794,7 @@ void saveFileBad (
 	readSaveFileState *state)
 {
 	char	buf[256];
-	char	filename[256];
+	char	filename[96];		/* base_filename is [80]; leave room for the appended suffix */
 	int	i, maxbad;
 
 /* Print an error message indicating failure to read the save file */
@@ -7721,7 +7721,7 @@ int selfTestInternal (
 	llhandle lldata;
 	unsigned long k, limit;
 	unsigned int i, iter;
-	char	buf[256], addl_msg[80];
+	char	buf[400], addl_msg[80];	/* buf must hold a message plus a 200 character FFT description */
 //	char	iniName[32];
 	time_t	start_time, current_time;
 	int	alternate_in_place, in_place, stop_reason;
@@ -8588,7 +8588,7 @@ int primeSieveTest (
 	int	thread_num)
 {
 	fachandle facdata;
-	char	buf[500];
+	char	buf[600];		/* Large enough for a message plus a 480 character factor */
 	FILE	*fd;
 	unsigned long p;
 	int	stop_reason;

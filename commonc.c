@@ -1394,7 +1394,7 @@ void nameAndReadIniFiles (
 				if (line[0] == 0) continue;
 				// Locate section headers
 				if (line[0] == '[') {
-					snprintf (section, sizeof (section), "%s", line+1);
+					truncated_strcpy (section, sizeof (section), line+1);
 					if (strchr (section, ']') != NULL) *strchr (section, ']') = 0;
 					continue;
 				}

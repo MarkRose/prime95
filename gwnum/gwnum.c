@@ -7284,7 +7284,9 @@ void gwfreeall (
 
 /* Go through the allocated list and free any user allocated gwnums that are freeable. */
 /* In other words, unless the user is using the BIGBUF kludge, free all possible memory. */
+/* Empty the cache of free gwnums too.  Its freeable gwnums are freed below, and gwfree_cached and gwgiantdealloc walk the list until NULL. */
 
+	gwdata->gwnum_free = NULL;
 	gwdata->gwnum_free_count = 0;
 	for (unsigned int i = 0; i < gwdata->gwnum_alloc_count; i++) {
 		gwnum	q = gwdata->gwnum_alloc[i];

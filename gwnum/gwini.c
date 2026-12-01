@@ -605,7 +605,7 @@ long IniSectionGetTimedInt (		/* Get a time-sensitive integer value from specifi
 	long	default_val,
 	unsigned int *seconds)		/* Return length of time this timed INI setting is good for. */
 {
-	char	buf[21], defval[21];	/* "%ld" of LONG_MIN is 20 characters */
+	char	buf[21], defval[21];	/* "%ld" of LONG_MIN is 20 characters where long is 64 bits */
 	sprintf (defval, "%ld", default_val);
 	IniSectionGetTimedString (filename, section, keyword, buf, sizeof (buf), defval, seconds);
 	return (atol (buf));
@@ -625,7 +625,7 @@ void IniSectionWriteInt (		/* Write an integer value to specified section of the
 	const char *keyword,
 	long	val)
 {
-	char	buf[21];		/* "%ld" of LONG_MIN is 20 characters */
+	char	buf[21];		/* "%ld" of LONG_MIN is 20 characters where long is 64 bits */
 	sprintf (buf, "%ld", val);
 	IniSectionWriteString (filename, section, keyword, buf);
 }

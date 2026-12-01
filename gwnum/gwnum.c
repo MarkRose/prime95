@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <memory.h>
 #include <string.h>
@@ -2175,6 +2176,10 @@ int gwsetup (
 
 	if (k < 1.0) return (GWERROR_K_TOO_SMALL);
 	if (k > 9007199254740991.0) return (GWERROR_K_TOO_LARGE);
+#if ULONG_MAX > 0xFFFFFFFFUL
+	/* gwnum supports 32-bit b, n and c, the size of a long under MSVC.  Where long is 64 bits, reject anything larger. */
+	if (b > 0xFFFFFFFFUL || n > 0xFFFFFFFFUL || c > 0x7FFFFFFFL || c < -0x7FFFFFFFL - 1) return (GWERROR_TOO_LARGE);
+#endif
 	if (gwdata->minimum_fftlen == 0) {
 		if (gwdata->cpu_flags & CPU_AVX512F) {
 			if (log2(b) * (double) n > MAX_PRIME_AVX512) return (GWERROR_TOO_LARGE);
@@ -2276,11 +2281,7 @@ int gwsetup (
 
 /* For future messages, format the input number as a string */
 
-	{
-		char	kbnc[80];	/* gw_as_string can return up to 79 characters, more than GWSTRING_REP holds */
-		gw_as_string (kbnc, orig_k, b, orig_n, c);
-		snprintf (gwdata->GWSTRING_REP, sizeof (gwdata->GWSTRING_REP), "%s", kbnc);
-	}
+	gw_as_string (gwdata->GWSTRING_REP, orig_k, b, orig_n, c);
 
 /* Return success */
 
@@ -2583,10 +2584,10 @@ int gwsetup_general_mod_giant (
 		error_code = gwsetup (gwdata, k, 2, n, c);
 		if (error_code) return (error_code);
 		if (d != 1) {
-			char	buf[sizeof (gwdata->GWSTRING_REP)];
+			char	buf[60];
 			strcpy (buf, gwdata->GWSTRING_REP);
-			if (isdigit (buf[0])) snprintf (gwdata->GWSTRING_REP, sizeof (gwdata->GWSTRING_REP), "(%s)/%lu", buf, d);
-			else snprintf (gwdata->GWSTRING_REP, sizeof (gwdata->GWSTRING_REP), "%s/%lu", buf, d);
+			if (isdigit (buf[0])) sprintf (gwdata->GWSTRING_REP, "(%s)/%lu", buf, d);
+			else sprintf (gwdata->GWSTRING_REP, "%s/%lu", buf, d);
 		}
 		return (0);
 	}
@@ -8296,12 +8297,11 @@ void gwfft_description (
 		strcat (buf, " using large pages");
 }
 
-/* Return a string representation of a k/b/n/c combination.  Callers may pass k values that gwsetup will reject (e.g. straight */
-/* from worktodo.txt), and "%.0f" of a huge double is over 300 digits.  Values of 1e16 or more are printed with "%.10g" so the */
-/* output never exceeds 79 characters: 17 (k) + "*" + 20 (b) + "^" + 20 (n) + sign + 19 (|c|) = 79, plus the terminating null. */
+/* Return a string representation of a k/b/n/c combination.  Callers may pass a k that gwsetup will reject (e.g. straight from */
+/* worktodo.txt), and "%.0f" of a huge double is over 300 digits, so k values of 1e16 or more are printed with "%.10g". */
 
 void gw_as_string (
-	char	*buf,		/* Buffer to return string in (at least 80 bytes) */
+	char	*buf,		/* Buffer to return string in */
 	double	k,		/* K in K*B^N+C */
 	unsigned long b,	/* B in K*B^N+C */
 	unsigned long n,	/* N in K*B^N+C */

@@ -164,6 +164,17 @@ int16_t *relp_set_selection (int L) {
 	return relp_set_easy20;
 }
 
+/* Copy one of the relp_sets above into a handle's 32-entry relp_sets array.  The tables above are shorter than 32 entries, */
+/* so copy only the entries the table has and zero the rest. */
+
+void copy_relp_sets (
+	int16_t	*dest,			/* A handle's 32-entry relp_sets array */
+	int16_t	*src)			/* A relp_set returned by relp_set_selection */
+{
+	memset (dest, 0, 32 * sizeof (int16_t));
+	memcpy (dest, src, (3 + src[0] + src[1] + src[2]) * sizeof (int16_t));
+}
+
 /* Return the maximum relp_set from the array of relp_sets */
 
 int16_t get_max_relp_set (
@@ -217,7 +228,7 @@ using relp_set_data_map = std::map<int16_t,relp_set_data,relpclasscomp>;
 class Dmultiple_data {
 public:
 	// Constructor
-	Dmultiple_data (int16_t rlub, uint64_t dlub) {val.x = NULL; val.z = NULL; relp_last_used_by = rlub; Dmult_last_used_by = dlub; base = addin = diff = 0; }
+	Dmultiple_data (int16_t rlub, uint64_t dlub) {gwdata = NULL; do_not_free_val = FALSE; val.x = NULL; val.z = NULL; relp_last_used_by = rlub; Dmult_last_used_by = dlub; base = addin = diff = 0; }
 	// Destructor
 	~Dmultiple_data () { if (!do_not_free_val) { gwfree (gwdata, val.x); gwfree (gwdata, val.z); } }
 	// Set val buffers
@@ -6229,7 +6240,7 @@ double ecm_stage2_impl (
 		ecmdata->TWO_FFT_STAGE2 = cost_data.TWO_FFT_STAGE2;
 		ecmdata->E = cost_data.E;
 		ecmdata->totrels = (int) cost_data.c.totrels;
-		memcpy (ecmdata->relp_sets, cost_data.c.relp_sets, sizeof (ecmdata->relp_sets));
+		copy_relp_sets (ecmdata->relp_sets, cost_data.c.relp_sets);
 		ecmdata->max_pairmap_Dsections = cost_data.c.max_pairmap_Dsections;
 		if (ecmdata->state < ECM_STATE_STAGE2 || ecmdata->last_relocatable > ecmdata->B2_start) ecmdata->last_relocatable = ecmdata->B2_start;
 	} else {
@@ -10428,6 +10439,8 @@ typedef struct {
 	gwnum	*poly2;		/* Array of poly2 coefficients for helper routine to compute */
 	uint64_t remaining_poly2_size; /* Number of poly2 coefficients to compute */
 	gwnum	*points;	/* Array of evaluated points for helper routine to accumulate into gg for later GCD */
+	gwnum	*accumulators;	/* Each helper's product of evaluated points.  The main thread multiplies these into gg. */
+	int	threaded_phases; /* TRUE if poly #2 coefficients and gg accumulation are done one gwnum at a time using all threads */
 } pm1handle;
 
 /* Perform cleanup functions. */
@@ -10443,6 +10456,7 @@ void pm1_cleanup (
 	free (pm1data->gg_binary), pm1data->gg_binary = NULL;
 	free (pm1data->nQx), pm1data->nQx = NULL;
 	free (pm1data->pairmap), pm1data->pairmap = NULL;
+	free (pm1data->accumulators), pm1data->accumulators = NULL;
 	polymult_done (&pm1data->polydata);
 	gwdone (&pm1data->gwdata);
 	pm1data->x = NULL;
@@ -11296,7 +11310,7 @@ int pm1_choose_B2 (
 				  uint64_t altB2 = altB1 + (uint64_t) (0.99 * (x.B2 - pm1data->B)); \
 				  x.compared_to_next_i = pm1prob (takeAwayBits, pm1data->w->sieve_depth, altB1,altB2) - cost_data.factor_probability; \
 				  x.compared_to_next_i = - fabs (x.compared_to_next_i); \
-				} else x.actual_i = x.i, x.compared_to_next_i = -100.0;
+				} else x.actual_i = x.i, x.compared_to_next_i = -100.0, x.D = 0, x.fac_pct = 0.0;
 
 // Return TRUE if x is better than y.
 // Each D value has its own breakeven point.  Significantly higher D values ought to be more efficient than lower D values.
@@ -11489,7 +11503,7 @@ double pm1_stage2_impl (
 	pm1data->stage2_type = cost_data.stage2_type;
 	if (pm1data->stage2_type == PM1_STAGE2_PAIRING) {
 		pm1data->totrels = cost_data.c.totrels;
-		memcpy (pm1data->relp_sets, cost_data.c.relp_sets, sizeof (pm1data->relp_sets));
+		copy_relp_sets (pm1data->relp_sets, cost_data.c.relp_sets);
 		pm1data->max_pairmap_Dsections = cost_data.c.max_pairmap_Dsections;
 	} else {
 		pm1data->poly1_size = cost_data.c.numrels;
@@ -11632,7 +11646,8 @@ void calc_exp2 (
 
 void pm1_helper (
 	int	helper_num,	// 0 = main thread, 1+ = helper thread num
-	gwhandle *gwdata,	// Single-threaded, thread-safe gwdata (probably cloned) to use
+	gwhandle *gwdata,	// Single-threaded, thread-safe gwdata (probably cloned) to use.  Or the main thread's multithreaded gwdata
+				// when the main thread does all the work (threaded_phases).
 	void	*info)
 {
 	pm1handle *pm1data = (pm1handle *) info;
@@ -11683,15 +11698,10 @@ void pm1_helper (
 			else gwmul3 (gwdata, pm1data->points[point], accumulator, accumulator, GWMUL_STARTNEXTFFT);
 		}
 
-		// Now apply the accumulator to gg
-		if (accumulator != NULL) {
-			gwfft (gwdata, accumulator, accumulator);
-			gwmutex_lock (&pm1data->polydata.poly_mutex);
-			gwmul3 (gwdata, accumulator, pm1data->gg, pm1data->gg, GWMUL_STARTNEXTFFT);
-//GW: (j == num_points-1 && (saving || stop_reason)) ? 0 : GWMUL_STARTNEXTFFT);
-//GW: re-check for saving/stop prior to last gg multiply?   
-			gwmutex_unlock (&pm1data->polydata.poly_mutex);
-		}
+		// Hand the accumulator to the main thread, which multiplies the accumulators into gg using all threads once the helpers
+		// are done.  Multiplying into gg here would mean single-threaded multiplies, one helper at a time under a mutex, while
+		// the other threads sit idle.
+		pm1data->accumulators[helper_num] = accumulator;
 	}
 }
 
@@ -13119,6 +13129,12 @@ OutputStr (thread_num, buf); }
 
 	if (pm1data.C > pm1data.C_done) {
 		pm1data.state = PM1_STATE_MIDSTAGE;
+		// Stage 2 init expects gg in binary.  Converting it also keeps it safe from the gwdone calls made when costing other FFT lengths.
+		ASSERTG (pm1data.gg_binary == NULL);
+		pm1data.gg_binary = allocgiant (((int) pm1data.gwdata.bit_length >> 5) + 10);
+		if (pm1data.gg_binary == NULL) goto oom;
+		gwtogiant (&pm1data.gwdata, pm1data.gg, pm1data.gg_binary);
+		gwfree (&pm1data.gwdata, pm1data.gg), pm1data.gg = NULL;
 		goto more_C;
 	}
 
@@ -13281,6 +13297,13 @@ pm1_polymult:
 		pm1data.helper_count = pm1data.stage2_threads;
 //	} else
 //		pm1data.helper_count = 1;
+
+// Decide how to thread computing poly #2 coefficients and accumulating gg.  Allocate the array where helpers return their products of points.
+
+	pm1data.threaded_phases = IniGetInt (INI_FILE, "Stage2ThreadedPhases", 1);
+	free (pm1data.accumulators);
+	pm1data.accumulators = (gwnum *) malloc (pm1data.polydata.max_num_threads * sizeof (gwnum));
+	if (pm1data.accumulators == NULL) goto lowmem;
 
 // Increase safety margin for proper polymult operation
 
@@ -13555,9 +13578,14 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&pm1data.gwdata);
 		pm1data.helper_work = PM1_COMPUTE_POLY2;				// Work type for helper to do
 		pm1data.poly2 = poly2;							// Array of poly2 coefficients
 
-		// If using polymult helper threads to accumulate the evaluated points, set gwnum to use only one thread and launch the helpers
-		polymult_launch_helpers (&pm1data.polydata);
-//GW: would need to set atomic		// else pm1_helper (0, &pm1data.gwdata, &pm1data);				// Or just have main thread do the work
+		// Either have the main thread compute every coefficient chain one gwnum at a time using all of gwnum's threads, or set gwnum
+		// to use only one thread and launch the helpers, each computing its own chains.  The first keeps the working set of each
+		// operation small enough to stay in a large L3 cache.  The second has every thread streaming its own gwnums through memory.
+		if (pm1data.threaded_phases) {
+			atomic_set (pm1data.polydata.helper_counter, 0);
+			pm1_helper (0, &pm1data.gwdata, &pm1data);
+		} else
+			polymult_launch_helpers (&pm1data.polydata);
 
 // Check for ESC before doing expensive polymult
 
@@ -13594,10 +13622,18 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&pm1data.gwdata);}
 		pm1data.points = poly2 + 2*pm1data.numrels;		// Points to accumulate were written over higher coefficients of poly2
 //GW:	stop reason/saving?
 
-		// If using polymult helper threads to accumulate the evaluated points, set gwnum to use only one thread and launch the helpers
-//GW		if (use_polymult_multithreading)
+		// Either have the main thread accumulate all the points one gwnum at a time using all of gwnum's threads, or set gwnum to use
+		// only one thread and launch the helpers, each accumulating its own share of the points.
+		for (int i = 0; i < pm1data.polydata.max_num_threads; i++) pm1data.accumulators[i] = NULL;
+		if (pm1data.threaded_phases) {
+			atomic_set (pm1data.polydata.helper_counter, 0);
+			pm1_helper (0, &pm1data.gwdata, &pm1data);
+		} else
 			polymult_launch_helpers (&pm1data.polydata);
-//GW: would need set_atomic		else pm1_helper (0, &pm1data.gwdata, &pm1data);		// Or just have main thread do the work
+
+		// Multiply the accumulators into gg using all threads
+		for (int i = 0; i < pm1data.polydata.max_num_threads; i++)
+			if (pm1data.accumulators[i] != NULL) gwmul3 (&pm1data.gwdata, pm1data.accumulators[i], pm1data.gg, pm1data.gg, GWMUL_STARTNEXTFFT);
 
 // Keep track of the sections processed thusfar
 
@@ -14587,6 +14623,8 @@ typedef struct {
 	gwnum	*poly2[2];	/* Arrays of poly2 coefficients (both halves) for helper routine to compute */
 	uint64_t remaining_poly2_size; /* Number of poly2 coefficients to compute */
 	gwnum	*points;	/* Array of evaluated points for helper routine to accumulate into gg for later GCD */
+	gwnum	*accumulators;	/* Each helper's product of evaluated points.  The main thread multiplies these into gg. */
+	int	threaded_phases; /* TRUE if poly #2 coefficients and gg accumulation are done one gwnum at a time using all threads */
 } pp1handle;
 
 /* Perform cleanup functions. */
@@ -14602,6 +14640,7 @@ void pp1_cleanup (
 	free (pp1data->V_binary), pp1data->V_binary = NULL;
 	free (pp1data->gg_binary), pp1data->gg_binary = NULL;
 	free (pp1data->helper_diffs), pp1data->helper_diffs = NULL;
+	free (pp1data->accumulators), pp1data->accumulators = NULL;
 	polymult_done (&pp1data->polydata);
 	gwdone (&pp1data->gwdata);
 	pp1data->V = pp1data->Vn = pp1data->Vn1 = pp1data->gg = NULL;
@@ -15238,7 +15277,7 @@ int pp1_choose_B2 (
 				  uint64_t altB2 = altB1 + (uint64_t) (0.99 * (x.B2 - pp1data->B)); \
 				  x.compared_to_next_i = pp1prob (altB1, altB2) - cost_data.factor_probability; \
 				  x.compared_to_next_i = - fabs (x.compared_to_next_i); \
-				} else x.actual_i = x.i, x.compared_to_next_i = -100.0;
+				} else x.actual_i = x.i, x.compared_to_next_i = -100.0, x.D = 0, x.fac_pct = 0.0;
 
 // Return TRUE if x is better than y.
 // Each D value has its own breakeven point.  Significantly higher D values ought to be more efficient than lower D values.
@@ -15432,7 +15471,7 @@ double pp1_stage2_impl (
 	pp1data->stage2_type = cost_data.stage2_type;
 	if (pp1data->stage2_type == PP1_STAGE2_PAIRING) {
 		pp1data->totrels = (int) cost_data.c.totrels;
-		memcpy (pp1data->relp_sets, cost_data.c.relp_sets, sizeof (pp1data->relp_sets));
+		copy_relp_sets (pp1data->relp_sets, cost_data.c.relp_sets);
 		pp1data->max_pairmap_Dsections = cost_data.c.max_pairmap_Dsections;
 	} else {
 		pp1data->poly1_size = cost_data.c.numrels;
@@ -15880,7 +15919,8 @@ void pp1_ext_pow (
 
 void pp1_helper (
 	int	helper_num,	// 0 = main thread, 1+ = helper thread num
-	gwhandle *gwdata,	// Single-threaded, thread-safe gwdata (probably cloned) to use
+	gwhandle *gwdata,	// Single-threaded, thread-safe gwdata (probably cloned) to use.  Or the main thread's multithreaded gwdata
+				// when the main thread does all the work (threaded_phases).
 	void	*info)
 {
 	pp1handle *pp1data = (pp1handle *) info;
@@ -15933,13 +15973,10 @@ void pp1_helper (
 			else gwmul3 (gwdata, pp1data->points[point], accumulator, accumulator, GWMUL_STARTNEXTFFT);
 		}
 
-		// Now apply the accumulator to gg
-		if (accumulator != NULL) {
-			gwfft (gwdata, accumulator, accumulator);
-			gwmutex_lock (&pp1data->polydata.poly_mutex);
-			gwmul3 (gwdata, accumulator, pp1data->gg, pp1data->gg, GWMUL_STARTNEXTFFT);
-			gwmutex_unlock (&pp1data->polydata.poly_mutex);
-		}
+		// Hand the accumulator to the main thread, which multiplies the accumulators into gg using all threads once the helpers
+		// are done.  Multiplying into gg here would mean single-threaded multiplies, one helper at a time under a mutex, while
+		// the other threads sit idle.
+		pp1data->accumulators[helper_num] = accumulator;
 	}
 }
 
@@ -17237,6 +17274,12 @@ pp1_polymult:
 	pp1data.helper_count = pp1data.stage2_threads;
 	if (pp1data.helper_count > pp1data.num_points) pp1data.helper_count = (int) pp1data.num_points;
 
+	// Decide how to thread computing poly #2 coefficients and accumulating gg.  Allocate the array where helpers return their products of points.
+	pp1data.threaded_phases = IniGetInt (INI_FILE, "Stage2ThreadedPhases", 1);
+	free (pp1data.accumulators);
+	pp1data.accumulators = (gwnum *) malloc (pp1data.polydata.max_num_threads * sizeof (gwnum));
+	if (pp1data.accumulators == NULL) goto lowmem;
+
 // Polymult stage 2 does not need a prime sieve
 
 	end_sieve (pp1data.sieve_info), pp1data.sieve_info = NULL;
@@ -17627,7 +17670,14 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&pp1data.gwdata);
 		pp1data.helper_work = PP1_COMPUTE_POLY2;				// Work type for helper to do
 		pp1data.poly2[0] = poly2[0];						// Arrays of poly2 coefficients
 		pp1data.poly2[1] = poly2[1];
-		polymult_launch_helpers (&pp1data.polydata);
+		// Either have the main thread compute every coefficient chain one gwnum at a time using all of gwnum's threads, or set gwnum
+		// to use only one thread and launch the helpers, each computing its own chains.  The first keeps the working set of each
+		// operation small enough to stay in a large L3 cache.  The second has every thread streaming its own gwnums through memory.
+		if (pp1data.threaded_phases) {
+			atomic_set (pp1data.polydata.helper_counter, 0);
+			pp1_helper (0, &pp1data.gwdata, &pp1data);
+		} else
+			polymult_launch_helpers (&pp1data.polydata);
 
 // Check for ESC before doing expensive polymult
 
@@ -17662,7 +17712,19 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&pp1data.gwdata);}
 		pp1data.polydata.helper_callback_data = &pp1data;
 		pp1data.helper_work = PP1_ACCUMULATING_GG;			// Work type for helper to do
 		pp1data.points = poly2[1] + 2*pp1data.numrels;			// Points to accumulate were written over higher coefficients of poly2
-		polymult_launch_helpers (&pp1data.polydata);
+
+		// Either have the main thread accumulate all the points one gwnum at a time using all of gwnum's threads, or set gwnum to use
+		// only one thread and launch the helpers, each accumulating its own share of the points.
+		for (int i = 0; i < pp1data.polydata.max_num_threads; i++) pp1data.accumulators[i] = NULL;
+		if (pp1data.threaded_phases) {
+			atomic_set (pp1data.polydata.helper_counter, 0);
+			pp1_helper (0, &pp1data.gwdata, &pp1data);
+		} else
+			polymult_launch_helpers (&pp1data.polydata);
+
+		// Multiply the accumulators into gg using all threads
+		for (int i = 0; i < pp1data.polydata.max_num_threads; i++)
+			if (pp1data.accumulators[i] != NULL) gwmul3 (&pp1data.gwdata, pp1data.accumulators[i], pp1data.gg, pp1data.gg, GWMUL_STARTNEXTFFT);
 
 // Keep track of the sections processed thusfar
 

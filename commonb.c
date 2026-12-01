@@ -3549,7 +3549,9 @@ check_stop_code:
 	{
 		int	exit_wait_time = IniGetInt (INI_FILE, "ExitWhenOutOfWork", 0);
 		if (exit_wait_time) {
-			Sleep (exit_wait_time * 1000);
+			// Wait up to exit_wait_time seconds for the results and proof files to be sent to the server.  Exit sooner if there is nothing left to send
+			// (or immediately, if not using PrimeNet) or if the user is stopping the program.
+			for (int waited = 0; waited < exit_wait_time && !WORKERS_STOPPING && primenet_transfers_pending (); waited += 5) Sleep (5 * 1000);
 			return (0);
 		}
 	}
@@ -6831,7 +6833,7 @@ begin:	gwinit (&lldata.gwdata);
 			uint32_t hi, lo;
 			// Generate a random initial shift count
 			srand ((unsigned) time (NULL));
-			lldata.units_bit = (rand () << 16) + rand ();
+			lldata.units_bit = ((uint32_t) rand () << 16) + rand ();
 			if (CPU_FLAGS & CPU_RDTSC) { rdtsc(&hi,&lo); lldata.units_bit += lo; }
 			// Let user override random initial shift count
 			lldata.units_bit = IniGetInt (INI_FILE, "InitialShiftCount", lldata.units_bit);
@@ -8458,7 +8460,7 @@ int lucas_QA (
 
 		if (lldata.units_bit >= p) {
 			uint32_t hi, lo;
-			lldata.units_bit = (rand () << 16) + rand ();
+			lldata.units_bit = ((uint32_t) rand () << 16) + rand ();
 			if (CPU_FLAGS & CPU_RDTSC) {
 				rdtsc (&hi, &lo);
 				lldata.units_bit += lo;
@@ -10506,7 +10508,7 @@ void createProofResiduesFile (
 
 				// Calculate a new proof power based on the size we were able to allocate
 				num_residues = (int) ((uint64_t) i * (uint64_t) sizeof (buf) / (uint64_t) (ps->residue_size + 16));
-				if (num_residues <= 31) new_power = 0;	// We couldn't allocate enough disk space for a proof power of 5
+				if (num_residues <= 31) new_power = 0, new_power_mult = 1;	// We couldn't allocate enough disk space for a proof power of 5
 				else if (num_residues <= 63) new_power = 5, new_power_mult = 3;
 				else if (num_residues <= 127) new_power = 6, new_power_mult = 2;
 				else if (num_residues <= 255) new_power = 7, new_power_mult = 2;
@@ -10984,6 +10986,7 @@ int generateProofFile (
 
 		fd = -1;
 		fdout = -1;
+		proof_file_start_offset = -1;	/* Not positioned yet.  A failure this early must leave any existing proof file alone. */
 		MD5Init (&context);
 		M = gwalloc (gwdata);
 		if (M == NULL) {
@@ -11180,7 +11183,9 @@ pfail_wont_get_better:
 		if (proofgen_waits > 2) proofgen_waits = 2;
 pfail:		if (fd >= 0) _close (fd);
 		if (fdout >= 0) {
-			_chsize_s (fdout, proof_file_start_offset);
+			// Discard what this attempt wrote.  If we failed before positioning the file we wrote nothing but the header, and the
+			// file may hold earlier partial proofs (or a complete proof) whose interim residues are gone -- leave it untouched.
+			if (proof_file_start_offset >= 0) _chsize_s (fdout, proof_file_start_offset);
 			_close (fdout);
 			if (proof_file_start_offset == 0) _unlink (tmp_proof_filename);
 		}
@@ -11987,7 +11992,10 @@ int prp (
 		if (ps.residue_type == PRIMENET_PRP_TYPE_FERMAT_VAR) ps.residue_type = PRIMENET_PRP_TYPE_FERMAT;
 		else if (ps.residue_type == PRIMENET_PRP_TYPE_SPRP_VAR) ps.residue_type = PRIMENET_PRP_TYPE_SPRP;
 	}
-	initiallog2k_iters = (int) floor (log2 (w->k));
+	// This is floor (log2 (k)).  Do not use log2, it rounds up to an integer for some k just below 2^50 through 2^53.
+	int	k_exponent;
+	(void) frexp (w->k, &k_exponent);
+	initiallog2k_iters = k_exponent - 1;
 
 /* If k=1,b=2 and we are doing a traditional Fermat PRP implementation, then interim residues are output based on the bit */
 /* representation of N = 2^n + c - 1.  N looks like this:
@@ -12081,6 +12089,10 @@ int prp (
 		// processing load somewhat and reduce the bandwidth required for obtaining proof files.  We hope to never use this option.
 		ps.proof_power = IniSectionGetInt (INI_FILE, SEC_PrimeNet, KEY_ProofPower, ps.proof_power);
 		ps.proof_power_mult = IniSectionGetInt (INI_FILE, SEC_PrimeNet, KEY_ProofPowerMult, ps.proof_power_mult);
+		if (ps.proof_power < 5) ps.proof_power = 0;
+		if (ps.proof_power > best_power) ps.proof_power = best_power;
+		if (ps.proof_power_mult < 1) ps.proof_power_mult = 1;
+		if (ps.proof_power_mult > 4) ps.proof_power_mult = 4;
 	}
 
 /* Init the write save file state.  This remembers which save files are Gerbicz-checked.  Do this initialization */
@@ -12448,7 +12460,7 @@ begin:	N = exp = NULL;
 			unsigned long word, bit_in_word;
 			// Generate a random initial shift count
 			srand ((unsigned) time (NULL));
-			ps.units_bit = (rand () << 16) + rand ();
+			ps.units_bit = ((uint32_t) rand () << 16) + rand ();
 			if (CPU_FLAGS & CPU_RDTSC) { uint32_t hi,lo; rdtsc(&hi,&lo); ps.units_bit += lo; }
 			// Let user override random initial shift count
 			ps.units_bit = IniGetInt (INI_FILE, "InitialShiftCount", ps.units_bit);
@@ -12928,7 +12940,7 @@ OutputStr (thread_num, "Iteration failed.\n");
 			if (ps.state == PRP_STATE_NORMAL || ps.state == PRP_STATE_GERB_MID_BLOCK || ps.state == PRP_STATE_DCHK_PASS1) {
 				// Make sure x has had the right number of squarings, the shift count is right, and the exponent is not corrupt
 				if (!prpBookkeepingOK (&ps, w) || expChecksum (exp) != exp_checksum ||
-				    (ps.two_power_opt && final_residue_counter != (unsigned long) floor (log2 (w->k)) +
+				    (ps.two_power_opt && final_residue_counter != initiallog2k_iters +
 							(ps.residue_type == PRIMENET_PRP_TYPE_FERMAT || ps.residue_type == PRIMENET_PRP_TYPE_FERMAT_VAR ||
 							 ps.residue_type == PRIMENET_PRP_TYPE_COFACTOR ? w->n : w->n - 1))) {
 					OutputBoth (thread_num, ERRMSG10);

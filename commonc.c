@@ -1974,6 +1974,37 @@ void incorporateIniAddFiles (void)
 	}
 }
 
+/* Read one line of worktodo.txt or worktodo.add.  Returns FALSE at end of file.  The trailing LF or CRLF is removed. */
+/* Unlike fgets, the whole line is always consumed.  If a line does not fit in the buffer, the rest of it is discarded */
+/* rather than returned as the next line.  A line that was too long or contained a NUL character is turned into a */
+/* comment, so that a partial line is never mistaken for work. */
+
+int readWorkToDoLine (
+	FILE	*fd,
+	char	*line,
+	int	linesize)
+{
+	int	ch, len, bad_line;
+
+	ch = getc (fd);
+	if (ch == EOF) return (FALSE);
+	for (len = 0, bad_line = FALSE; ch != EOF && ch != '\n'; ch = getc (fd)) {
+		if (ch == 0) bad_line = TRUE;
+		else if (len < linesize - 2) line[len++] = (char) ch;	/* Leave room to prepend a comment character */
+		else bad_line = TRUE;
+	}
+	if (len && line[len-1] == '\r') len--;
+	line[len] = 0;
+	if (bad_line && isalpha ((unsigned char) line[0])) {
+		char	buf[200];
+		sprintf (buf, "Illegal line in worktodo.txt file (too long or contains a NUL): %.80s\n", line);
+		OutputSomewhere (MAIN_THREAD_NUM, buf);
+		memmove (line + 1, line, len + 1);
+		line[0] = ';';
+	}
+	return (TRUE);
+}
+
 /* Merge worktodo.add file into the worktodo.txt file */
 
 int incorporateWorkToDoAddFile (void)
@@ -1984,7 +2015,7 @@ static	int	worktodo_add_disabled = FALSE;
 	int	rc;
 	FILE	*fd;
 	unsigned int tnum;
-	char	line[2048];
+	char	line[16384];
 
 /* If add files have been disabled (see below) then we're all done */
 
@@ -2012,14 +2043,9 @@ static	int	worktodo_add_disabled = FALSE;
 
 	gwmutex_lock (&WORKTODO_MUTEX);
 	tnum = 0;
-	while (fgets (line, sizeof (line), fd)) {
+	while (readWorkToDoLine (fd, line, sizeof (line))) {
 		struct work_unit *w;
-		int	rc;
 
-/* Remove trailing CRLFs */
-
-		if (line[0] && line[strlen(line)-1] == '\n') line[strlen(line)-1] = 0;
-		if (line[0] && line[strlen(line)-1] == '\r') line[strlen(line)-1] = 0;
 		if (line[0] == 0) continue;
 
 /* If this is a section header find the matching section header in worktodo.txt.  If no match is found, add this to the */
@@ -2761,6 +2787,16 @@ int addToWorkUnitArray (
 	return (0);
 }
 
+/* Return the largest number of bits the FFT code can handle on this CPU.  This mirrors the sanity check in gwsetup. */
+
+static unsigned long maxFFTbits (void)
+{
+	return ((CPU_FLAGS & CPU_AVX512F) ? MAX_PRIME_AVX512 :
+		(CPU_FLAGS & CPU_FMA3) ? MAX_PRIME_FMA3 :
+		(CPU_FLAGS & CPU_AVX) ? MAX_PRIME_AVX :
+		(CPU_FLAGS & CPU_SSE2) ? MAX_PRIME_SSE2 : MAX_PRIME);
+}
+
 /* Parse one worktodo.txt line */
 
 int parseWorkToDoLine (
@@ -2768,13 +2804,21 @@ int parseWorkToDoLine (
 	struct work_unit *w)
 {
 	char	keyword[20], buf[200];
-	char	*value;
+	char	*value, *orig_line;
 	int	i;
 
 /* All lines other than keyword=value are saved as comment lines. */
 
 	memset (w, 0, sizeof (struct work_unit));
+	orig_line = NULL;
 	if (((line[0] < 'A' || line[0] > 'Z') && (line[0] < 'a' || line[0] > 'z'))) goto comment;
+
+/* Parsing strips the assignment ID and other prefixes from line.  Save a copy so that a line we cannot process is kept */
+/* exactly as it was read. */
+
+	orig_line = (char *) malloc (strlen (line) + 1);
+	if (orig_line == NULL) goto nomem;
+	strcpy (orig_line, line);
 
 /* Otherwise, parse keyword=value lines */
 
@@ -2810,9 +2854,11 @@ int parseWorkToDoLine (
 	}
 
 /* Parse the FFT length to use.  The syntax is FFT_length for x87 cpus and FFT2_length for SSE2 machines.  We support two syntaxes so that an */
-/* assignment moved from an x87 to-or-from an SSE2 machine will recalculate the soft FFT crossover. */
+/* assignment moved from an x87 to-or-from an SSE2 machine will recalculate the soft FFT crossover.  Check for the '=' so that we never */
+/* skip past the end of the line. */
 
-	if (toupper (value[0]) == 'F' && toupper (value[1]) == 'F' && toupper (value[2]) == 'T') {
+	if (toupper (value[0]) == 'F' && toupper (value[1]) == 'F' && toupper (value[2]) == 'T' &&
+	    (value[3] == '=' || (value[3] == '2' && value[4] == '='))) {
 		int	sse2;
 		unsigned long fftlen;
 		char	*p;
@@ -3136,6 +3182,12 @@ int parseWorkToDoLine (
 		w->known_factors[i] = 0;
 		for (i = 0; i < (int) strlen (w->known_factors); i++)
 			if (!isdigit (w->known_factors[i])) w->known_factors[i] = ',';
+		// An empty list or an empty entry in the list cannot be parsed as a factor
+		if (w->known_factors[0] == 0 || w->known_factors[0] == ',' || strstr (w->known_factors, ",,") != NULL) {
+			sprintf (buf, "Error: Worktodo.txt file contained an empty known factor\n");
+			OutputBoth (MAIN_THREAD_NUM, buf);
+			goto illegal_line;
+		}
 	}
 
 /* If this is ECM or P-1 on a Fermat number, then automatically add known Fermat factors */
@@ -3145,8 +3197,13 @@ int parseWorkToDoLine (
 /* Make sure this line of work from the file makes sense. The exponent should be a prime number, bounded by values we can handle, and we */
 /* should never be asked to factor a number more than we are capable of. */
 
-	if (w->k < 1.0 || w->b < 2 || (w->gmp_ecm_file == NULL && w->n < 1) || w->c == 0) {
-		sprintf (buf, "Error: Illegal number in worktodo.txt file, k < 1 or b < 2 or n < 1 or c = 0\n");
+/* k must be an integer that gwsetup accepts (this test also rejects NaN).  b and n must fit in 32 bits and c in a signed */
+/* 32-bit value.  Save files store them that way, and gwnum assumes it: b = 2^32 crashes gwsetup and c = -2^32-1 is treated as -1. */
+
+	if (! (w->k >= 1.0 && w->k <= 9007199254740991.0 && w->k == floor (w->k)) ||
+	    w->b < 2 || w->b > 0xFFFFFFFFUL || (w->gmp_ecm_file == NULL && w->n < 1) || w->n > 0xFFFFFFFFUL ||
+	    w->c == 0 || w->c < -0x7FFFFFFFL || w->c > 0x7FFFFFFFL) {
+		sprintf (buf, "Error: Illegal number in worktodo.txt file, k, b, n or c is out of range or k is not an integer\n");
 		OutputBoth (MAIN_THREAD_NUM, buf);
 		goto illegal_line;
 	}
@@ -3159,12 +3216,15 @@ int parseWorkToDoLine (
 	}
 	if ((w->work_type == WORK_TEST || w->work_type == WORK_DBLCHK || w->work_type == WORK_ADVANCEDTEST) &&
 	    (w->n < MIN_PRIME ||
-	     (w->minimum_fftlen == 0 &&
-	      w->n > (unsigned long) ((CPU_FLAGS & CPU_AVX512F) ? MAX_PRIME_AVX512 :
-				      (CPU_FLAGS & CPU_FMA3) ? MAX_PRIME_FMA3 :
-				      (CPU_FLAGS & CPU_AVX) ? MAX_PRIME_AVX :
-				      (CPU_FLAGS & CPU_SSE2) ? MAX_PRIME_SSE2 : MAX_PRIME)))) {
+	     (w->minimum_fftlen == 0 && w->n > maxFFTbits ()))) {
 		sprintf (buf, "Error: Worktodo.txt file contained bad LL exponent: %ld\n", w->n);
+		OutputBoth (MAIN_THREAD_NUM, buf);
+		goto illegal_line;
+	}
+	if ((w->work_type == WORK_PRP || w->work_type == WORK_PMINUS1 || w->work_type == WORK_PFACTOR ||
+	     w->work_type == WORK_PPLUS1 || w->work_type == WORK_ECM || w->work_type == WORK_CERT) &&
+	    w->gmp_ecm_file == NULL && w->minimum_fftlen == 0 && log2 ((double) w->b) * (double) w->n > (double) maxFFTbits ()) {
+		sprintf (buf, "Error: Worktodo.txt file contained number too large for the FFT code: %.17g*%lu^%lu%+ld\n", w->k, w->b, w->n, w->c);
 		OutputBoth (MAIN_THREAD_NUM, buf);
 		goto illegal_line;
 	}
@@ -3207,21 +3267,25 @@ int parseWorkToDoLine (
 
 // Return success
 
+	free (orig_line);
 	return (0);
 
 // Handle error conditions
 
 illegal_line:
-	sprintf (buf, "Illegal line in worktodo.txt file: %.80s\n", line);
+	sprintf (buf, "Illegal line in worktodo.txt file: %.80s\n", orig_line);
 	OutputSomewhere (MAIN_THREAD_NUM, buf);
 
 comment:w->work_type = WORK_NONE;
+	if (orig_line != NULL) strcpy (line, orig_line);
 	w->comment = (char *) malloc (strlen (line) + 1);
 	if (w->comment == NULL) goto nomem;
 	strcpy (w->comment, line);
+	free (orig_line);
 	return (0);
 
-nomem:	return (OutOfMemory (MAIN_THREAD_NUM));
+nomem:	free (orig_line);
+	return (OutOfMemory (MAIN_THREAD_NUM));
 }
 
 /* Read the entire worktodo.txt file into memory.  Return error_code if we have a memory or file I/O error. */
@@ -3289,13 +3353,9 @@ int readWorkToDoFile (void)
 
 	tnum = 0;
 	linenum = 0;
-	while (fgets (line, sizeof (line), fd)) {
+	while (readWorkToDoLine (fd, line, sizeof (line))) {
 	    struct work_unit *w;
 
-/* Remove trailing CRLFs */
-
-	    if (line[0] && line[strlen(line)-1] == '\n') line[strlen(line)-1] = 0;
-	    if (line[0] && line[strlen(line)-1] == '\r') line[strlen(line)-1] = 0;
 	    linenum++;
 
 /* Allocate a work unit structure */
@@ -3313,6 +3373,7 @@ int readWorkToDoFile (void)
 			     "Too many sections in worktodo.txt.  Moving work from section #%u to #%u.\n",
 			     tnum + 1, tnum % NUM_WORKERS + 1);
 		    OutputSomewhere (MAIN_THREAD_NUM, buf);
+		    line[sizeof (line) - 10] = 0;	/* Make room for the 9-character prefix */
 		    safe_strcpy (line + 9, line);
 		    memcpy (line, ";;MOVED;;", 9);
 		    WORKTODO_CHANGED = TRUE;
@@ -5609,7 +5670,8 @@ void readMessage (
 	int	fd,
 	long	*offset,	/* Offset of the message */
 	short	*msgType,	/* 0 = no message */
-	void	*msg)
+	void	*msg,
+	size_t	msgsize)	/* Size of the buffer msg points to */
 {
 	short	datalen;
 
@@ -5619,6 +5681,19 @@ void readMessage (
 		*offset = _lseek (fd, 0, SEEK_CUR);
 		if (_read (fd, msgType, sizeof (short)) != sizeof (short)) break;
 		if (_read (fd, &datalen, sizeof (short)) != sizeof (short)) break;
+
+/* The length comes from the file, so never trust it.  A negative length cannot be skipped over, so stop reading the spool file. */
+/* A message too big for our buffer cannot be one we wrote: skip over it rather than overflowing the buffer. */
+
+		if (datalen < 0) {
+			LogMsg ("Corrupt spool file.  Remaining messages ignored.\n");
+			break;
+		}
+		if ((size_t) datalen > msgsize) {
+			LogMsg ("Corrupt spool file.  Message ignored.\n");
+			if (_lseek (fd, datalen, SEEK_CUR) < 0) break;
+			continue;
+		}
 
 /* Read the body of the message */
 
@@ -6070,7 +6145,7 @@ static	int	send_message_retry_count = 0;
 	double	est, work_to_get, unreserve_threshold;
 	int	rc, stop_reason;
 	int	talked_to_server = FALSE;
-	int	can_get_cert_work, can_get_small_cert_work, sent_prp_result;
+	int	can_get_cert_work, can_get_small_cert_work = FALSE, sent_prp_result;
 	int	server_options_counter, retry_count;
 	char	buf[1000];
 
@@ -6280,7 +6355,7 @@ retry:
 		if (fd < 0) goto locked_leave;
 		_lseek (fd, msg_offset, SEEK_SET);
 		memset (&msg, 0, sizeof (msg));		// Clear msg in case spool file was written by an older prime95 version
-		readMessage (fd, &msg_offset, &msgType, &msg);
+		readMessage (fd, &msg_offset, &msgType, &msg, sizeof (msg));
 		new_offset = _lseek (fd, 0, SEEK_CUR);
 		_close (fd);
 		gwmutex_unlock (&SPOOL_FILE_MUTEX);
@@ -7330,6 +7405,20 @@ int inUploadWindow (int *minutes_to_start)
 
 	if (start_time <= end_time) return (current_time >= start_time && current_time <= end_time);
 	return (current_time >= start_time || current_time <= end_time);
+}
+
+/* Return TRUE if there is anything left to send to the PrimeNet server: results or other messages waiting in the spool file, or proof files */
+/* waiting to be uploaded.  The spool file is deleted once the communication thread has sent everything in it.  This is used to let mprime exit */
+/* as soon as it has nothing more to send rather than after a fixed delay.  It returns FALSE when not using PrimeNet as nothing will be sent. */
+
+int primenet_transfers_pending (void)
+{
+	char	proof_files[50][512];		// We can send up to 50 proof files
+
+	if (!USE_PRIMENET) return (FALSE);
+	if (fileExists (SPOOL_FILE)) return (TRUE);
+	if (IniSectionGetInt (INI_FILE, SEC_PrimeNet, KEY_ProofUploads, 1) && ProofFileNames (proof_files) > 0) return (TRUE);
+	return (FALSE);
 }
 
 /* This routine runs in its own thread continuously looking for proof files to upload */

@@ -268,10 +268,12 @@ struct pmhandle_struct {
 	gwatomic next_thread_num;	// Lets us generate a unique id for each helper thread
 	bool volatile all_work_assigned; // Flag indicating all helper thread work has been assigned (some helpers ma still be active)
 	gwthread *thread_ids;		// Thread ids for the spawned threads
-	uint64_t twiddles_initialized;	// FFT size twiddle tables are built for
-	bool	twiddles_are_from_cache; // TRUE if the current twiddles came from the twiddle cache
-	double	*twiddles1;		// Sin/cos table for radix-3
-	double	*twiddles2;		// Sin/cos table for radix-4 and radix-5
+	uint64_t twiddles_initialized;	// FFT size of the uncached twiddle tables below (zero if none).  Used when the twiddle cache is off or full.
+	double	*twiddles1;		// Uncached sin/cos table for radix-3
+	double	*twiddles2;		// Uncached sin/cos table for radix-4 and radix-5
+	double	**retired_twiddles;	// Twiddle tables no longer current that helper threads may still be using.  Freed when no polymult is running.
+	int	num_retired_twiddles;	// Number of entries in retired_twiddles
+	int	max_retired_twiddles;	// Allocated size of retired_twiddles
 	// Brute force from outvec_size [1..KARAT_BREAK), Karatsuba from [KARAT_BREAK..FFT_BREAK), FFT from [FFT_BREAK..infinity)
 	int	KARAT_BREAK;		// Output vector size where we switch from brute force to Karatsuba
 	int	FFT_BREAK;		// Output vector size where we switch from Karatsuba to FFTs

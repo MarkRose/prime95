@@ -87,7 +87,8 @@
 // Forward declarations required for the SSE2, AVX, FMA, AVX512 compiles
 void pick_pass_sizes (pmhandle *pmdata, uint64_t fftsize, uint32_t *p1size, uint32_t *p2size);
 unsigned long cache_line_offset (gwhandle *gwdata, unsigned long i);
-void generate_sincos (pmhandle *pmdata, uint64_t);
+void generate_sincos (pmhandle *pmdata, uint64_t, double **, double **);
+void free_retired_twiddles (pmhandle *pmdata);
 void zpad7_fft (gwhandle *gwdata, gwnum g);
 uint64_t compress_line (char *buf, uint64_t size, int num_compressed_blks);
 void decompress_line_slice (char *inbuf, char *outbuf, 	preprocessed_poly_header *hdr, uint64_t slice_start, uint64_t slice_end, int cvdt_size);
@@ -639,13 +640,17 @@ void polymult_done (
 		}
 		pmdata->cached_twiddles_count = 0;
 	}
-	if (pmdata->twiddles_initialized && !pmdata->twiddles_are_from_cache) {
+	if (pmdata->twiddles_initialized) {
 		aligned_free (pmdata->twiddles1);
 		aligned_free (pmdata->twiddles2);
 	}
 	pmdata->twiddles_initialized = 0;
 	pmdata->twiddles1 = NULL;
 	pmdata->twiddles2 = NULL;
+	free_retired_twiddles (pmdata);
+	free (pmdata->retired_twiddles);
+	pmdata->retired_twiddles = NULL;
+	pmdata->max_retired_twiddles = 0;
 }
 
 
@@ -846,94 +851,116 @@ const	double INV13 = 0.07692307692307692307692307692308;	// 1/13
 
 // Helper routines for FFT code
 
-// Generate radix-3/4/5 twiddle factors
+// Remember twiddle tables that are no longer current.  Helper threads in this polymult may still be using them (one polymult can use several FFT sizes
+// at once), so they are freed later, when no polymult is running.  Caller must hold the poly_mutex when multi-threading.
+static void retire_twiddles (
+	pmhandle *pmdata,		// Handle for polymult library
+	double	*twiddles1,		// Radix-3 table (may be NULL)
+	double	*twiddles2)		// Radix-4/5 table
+{
+	if (pmdata->num_retired_twiddles + 2 > pmdata->max_retired_twiddles) {
+		int	new_max = pmdata->max_retired_twiddles ? 2 * pmdata->max_retired_twiddles : 16;
+		double	**p = (double **) realloc (pmdata->retired_twiddles, new_max * sizeof (double *));
+		if (p == NULL) return;		// Out of memory.  Leak the tables rather than free tables a helper might be using.
+		pmdata->retired_twiddles = p;
+		pmdata->max_retired_twiddles = new_max;
+	}
+	if (twiddles1 != NULL) pmdata->retired_twiddles[pmdata->num_retired_twiddles++] = twiddles1;
+	if (twiddles2 != NULL) pmdata->retired_twiddles[pmdata->num_retired_twiddles++] = twiddles2;
+}
+
+// Free the retired twiddle tables.  Call only when no polymult helper threads are running.
+void free_retired_twiddles (
+	pmhandle *pmdata)		// Handle for polymult library
+{
+	for (int i = 0; i < pmdata->num_retired_twiddles; i++) aligned_free (pmdata->retired_twiddles[i]);
+	pmdata->num_retired_twiddles = 0;
+}
+
+// Return radix-3/4/5 twiddle factors for an FFT size, generating them if necessary.  The caller must use the returned tables, not pmdata's fields:
+// threads working on different FFT sizes in the same polymult call each get their own tables.  The tables stay valid until the polymult call ends.
 void generate_sincos (
 	pmhandle *pmdata,		// Handle for polymult library
-	uint64_t fft_size)
+	uint64_t fft_size,		// FFT size the twiddles are for
+	double	**twiddles1,		// Returned radix-3 table (NULL when fft_size is not a multiple of 3)
+	double	**twiddles2)		// Returned radix-4/5 table
 {
 	const long double twopi = 2.0L * 3.1415926535897932384626433L;
 #define gen_twid(t,a)	{long double c,s; c=cosl(a); s=sinl(a)+1e-80; (t)[0]=(double)(c/s); (t)[1]=(double)s; }
 
-	// Return quickly if twiddles have already been initialized
-	if (pmdata->twiddles_initialized && pmdata->twiddles_initialized == fft_size) return;
-
-	// Make sure only one thread initializes the twiddles
+	// Look up and change the twiddle state only under the mutex.  An unlocked fast path is not safe: another thread could see a new FFT size
+	// before the matching table pointers.
 	if (pmdata->num_threads > 1) gwmutex_lock (&pmdata->poly_mutex);
-
-	// If some other thread beat us to the initialization, then return
-	if (pmdata->twiddles_initialized && pmdata->twiddles_initialized == fft_size) {
-		if (pmdata->num_threads > 1) gwmutex_unlock (&pmdata->poly_mutex);
-		return;
-	}
 
 //GW: accept fft_size < pmdata->twiddles_initialized (at least for power of 2)??
 
-	// Free the previous twiddles unless they are cached
-	if (pmdata->twiddles_initialized && !pmdata->twiddles_are_from_cache) {
-		aligned_free (pmdata->twiddles1);
-		aligned_free (pmdata->twiddles2);
+	// Use the uncached twiddles if they are the right size
+	if (pmdata->twiddles_initialized == fft_size) {
+		*twiddles1 = pmdata->twiddles1;
+		*twiddles2 = pmdata->twiddles2;
+		if (pmdata->num_threads > 1) gwmutex_unlock (&pmdata->poly_mutex);
+		return;
 	}
 
 	// Look for desired twiddles in the cache
 	if (pmdata->cached_twiddles_enabled) {
 		for (int i = 0; i < pmdata->cached_twiddles_count; i++) {
 			if (fft_size == pmdata->cached_twiddles[i].size) {
-				pmdata->twiddles1 = pmdata->cached_twiddles[i].twiddles1;
-				pmdata->twiddles2 = pmdata->cached_twiddles[i].twiddles2;
-				pmdata->twiddles_initialized = fft_size;
-				pmdata->twiddles_are_from_cache = TRUE;
+				*twiddles1 = pmdata->cached_twiddles[i].twiddles1;
+				*twiddles2 = pmdata->cached_twiddles[i].twiddles2;
 				if (pmdata->num_threads > 1) gwmutex_unlock (&pmdata->poly_mutex);
 				return;
 			}
 		}
 	}
 
-	// Clear previous state
-	pmdata->twiddles_initialized = 0;
-	pmdata->twiddles1 = NULL;
-	pmdata->twiddles2 = NULL;
-
 	// Generate twiddles for radix-3 butterflies
+	double	*new_twiddles1 = NULL;
+	double	*new_twiddles2;
 	uint64_t size = fft_size;
 	if (size % 3 == 0) {
 		long double twopi_over_size = twopi / (long double) size;
-		pmdata->twiddles1 = (double *) aligned_malloc ((size_t) (size/3 * 2 * sizeof (double)), 64);
+		new_twiddles1 = (double *) aligned_malloc ((size_t) (size/3 * 2 * sizeof (double)), 64);
 		for (unsigned int i = 0; i < size/3; i++) {
 			long double angle = twopi_over_size * (long double) i;
-			gen_twid (&pmdata->twiddles1[2*i], angle);
+			gen_twid (&new_twiddles1[2*i], angle);
 		}
 		while (size % 3 == 0) size /= 3;
 	}
 
 	// Generate twiddles for radix-4/5 butterflies
 	long double twopi_over_size = twopi / (long double) size;
-	pmdata->twiddles2 = (double *) aligned_malloc ((size_t) (size/4 * 2 * 2 * sizeof (double)), 64);
+	new_twiddles2 = (double *) aligned_malloc ((size_t) (size/4 * 2 * 2 * sizeof (double)), 64);
 	for (unsigned int i = 0; i < size/4; i++) {
 		double long angle = twopi_over_size * (long double) i;
-		gen_twid (&pmdata->twiddles2[2*(2*i)], angle);
-		gen_twid (&pmdata->twiddles2[2*(2*i+1)], 2.0L*angle);
+		gen_twid (&new_twiddles2[2*(2*i)], angle);
+		gen_twid (&new_twiddles2[2*(2*i+1)], 2.0L*angle);
 	}
 
-	// Set size
-	pmdata->twiddles_initialized = fft_size;
-	pmdata->twiddles_are_from_cache = FALSE;
-
-	// Add twiddles to the caches
+	// Add twiddles to the cache.  Retire, rather than free, an entry we replace.
 	if (pmdata->cached_twiddles_enabled && !pmdata->twiddle_cache_additions_disabled) {
 		int i;
 		if (pmdata->cached_twiddles_count < 40) i = pmdata->cached_twiddles_count++;
 		else {
-			i = fft_size % 37;		// Delete random entry
-			aligned_free (pmdata->cached_twiddles[i].twiddles1);
-			aligned_free (pmdata->cached_twiddles[i].twiddles2);
+			i = fft_size % 37;		// Replace random entry
+			retire_twiddles (pmdata, pmdata->cached_twiddles[i].twiddles1, pmdata->cached_twiddles[i].twiddles2);
 		}
 		pmdata->cached_twiddles[i].size = fft_size;
-		pmdata->cached_twiddles[i].twiddles1 = pmdata->twiddles1;
-		pmdata->cached_twiddles[i].twiddles2 = pmdata->twiddles2;
-		pmdata->twiddles_are_from_cache = TRUE;
+		pmdata->cached_twiddles[i].twiddles1 = new_twiddles1;
+		pmdata->cached_twiddles[i].twiddles2 = new_twiddles2;
+	}
+
+	// Otherwise make them the uncached twiddles.  Retire, rather than free, the previous uncached twiddles.
+	else {
+		if (pmdata->twiddles_initialized) retire_twiddles (pmdata, pmdata->twiddles1, pmdata->twiddles2);
+		pmdata->twiddles1 = new_twiddles1;
+		pmdata->twiddles2 = new_twiddles2;
+		pmdata->twiddles_initialized = fft_size;
 	}
 
 	// Unlock and return
+	*twiddles1 = new_twiddles1;
+	*twiddles2 = new_twiddles2;
 	if (pmdata->num_threads > 1) gwmutex_unlock (&pmdata->poly_mutex);
 }
 
@@ -2986,6 +3013,9 @@ typedef struct {
 	unsigned int powers_of_two;		// Count of powers of two in fft_size
 	uint32_t pass1_size;			// Size of pass 1 in a two-pass FFT
 	uint32_t pass2_size;			// Size of pass 2 in a two-pass FFT
+	uint64_t twiddles_size;			// FFT size twiddles1 and twiddles2 are for (zero if not fetched yet)
+	double	*twiddles1;			// Radix-3 twiddles from generate_sincos
+	double	*twiddles2;			// Radix-4/5 twiddles from generate_sincos
 	uint64_t starting_twiddle3_stride;	// Starting stride in a fft_line_pass for the radix-3 twiddles data
 	uint64_t starting_twiddle45_stride;	// Starting stride in a fft_line_pass for the radix-4/5 twiddles data
 	unsigned int pass;			// Pass number (1,2,3).  The pointwise multiplication takes place in pass 2.
@@ -3119,7 +3149,7 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 						dest[outstride1*(group + group_member + 2*stride)] = c;
 					}
 					else {			// Apply twiddles
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles1[2*twiddle_idx]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles1[2*twiddle_idx]);
 						VDT sin866 = mulpd (_866, twiddle1.sin);
 						cvrmul (tmp23, twiddle1.sin, tmp23);
 						cvadd (a, a, b_plus_c);				// a + b + c
@@ -3152,7 +3182,7 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 						dest[group_member + 2*stride] = c;
 					}
 					else {			// Apply twiddles
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles1[2*twiddle_idx]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles1[2*twiddle_idx]);
 						VDT sin866 = mulpd (_866, twiddle1.sin);
 						cvrmul (tmp23, twiddle1.sin, tmp23);
 						cvadd (a, a, b_in);				// a + b + c=0
@@ -3176,7 +3206,7 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 						dest[group_member + 2*stride] = a;
 					}
 					else {			// Apply twiddles
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles1[2*twiddle_idx]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles1[2*twiddle_idx]);
 						dest[group_member] = a;
 						twidmulandconjmul (dest[group_member + stride], dest[group_member + 2*stride], a, twiddle1);
 					}
@@ -3252,8 +3282,8 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 						dest[outstride1*(group + group_member + 4*stride)] = e;
 					}
 					else {			// Apply twiddles
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles2[4*twiddle_idx]);
-						TVDT twiddle2; twidload (twiddle2, &pmdata->twiddles2[4*twiddle_idx+2]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles2[4*twiddle_idx]);
+						TVDT twiddle2; twidload (twiddle2, &pd->twiddles2[4*twiddle_idx+2]);
 						VDT sin1_951 = mulpd (_951, twiddle1.sin);
 						VDT sin2_951 = mulpd (_951, twiddle2.sin);
 						cvrmul   (tmp25a, twiddle1.sin, tmp25a);
@@ -3304,8 +3334,8 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 						dest[group_member + 4*stride] = e;
 					}
 					else {			// Apply twiddles
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles2[4*twiddle_idx]);
-						TVDT twiddle2; twidload (twiddle2, &pmdata->twiddles2[4*twiddle_idx+2]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles2[4*twiddle_idx]);
+						TVDT twiddle2; twidload (twiddle2, &pd->twiddles2[4*twiddle_idx+2]);
 						VDT sin1_951 = mulpd (_951, twiddle1.sin);
 						VDT sin2_951 = mulpd (_951, twiddle2.sin);
 						cvrmul   (tmp25a, twiddle1.sin, tmp25a);
@@ -3350,8 +3380,8 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 						dest[group_member + 4*stride] = e;
 					}
 					else {			// Apply twiddles
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles2[4*twiddle_idx]);
-						TVDT twiddle2; twidload (twiddle2, &pmdata->twiddles2[4*twiddle_idx+2]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles2[4*twiddle_idx]);
+						TVDT twiddle2; twidload (twiddle2, &pd->twiddles2[4*twiddle_idx+2]);
 						VDT sin1_951 = mulpd (_951, twiddle1.sin);
 						VDT sin2_951 = mulpd (_951, twiddle2.sin);
 						cvrmul   (tmp25a, twiddle1.sin, tmp25a);
@@ -3390,8 +3420,8 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 						dest[group_member + 4*stride] = e;
 					}
 					else {			// Apply twiddles
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles2[4*twiddle_idx]);
-						TVDT twiddle2; twidload (twiddle2, &pmdata->twiddles2[4*twiddle_idx+2]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles2[4*twiddle_idx]);
+						TVDT twiddle2; twidload (twiddle2, &pd->twiddles2[4*twiddle_idx+2]);
 						VDT sin1_951 = mulpd (_951, twiddle1.sin);
 						VDT sin2_m588 = mulpd (_m588, twiddle2.sin);
 						cvrmul   (tmp25a, twiddle1.sin, tmp25a);
@@ -3421,8 +3451,8 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 						dest[group_member + 4*stride] = a;
 					}
 					else {			// Apply twiddles
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles2[4*twiddle_idx]);
-						TVDT twiddle2; twidload (twiddle2, &pmdata->twiddles2[4*twiddle_idx+2]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles2[4*twiddle_idx]);
+						TVDT twiddle2; twidload (twiddle2, &pd->twiddles2[4*twiddle_idx+2]);
 						dest[group_member] = a;
 						twidmulandconjmul (dest[group_member + stride], dest[group_member + 4*stride], a, twiddle1);
 						twidmulandconjmul (dest[group_member + 2*stride], dest[group_member + 3*stride], a, twiddle2);
@@ -3472,8 +3502,8 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 						dest[outstride1*(group + group_member + 3*stride)] = d;
 					}
 					else {			// Apply twiddles
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles2[4*twiddle_idx]);
-						TVDT twiddle2; twidload (twiddle2, &pmdata->twiddles2[4*twiddle_idx+2]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles2[4*twiddle_idx]);
+						TVDT twiddle2; twidload (twiddle2, &pd->twiddles2[4*twiddle_idx+2]);
 						cvrmul   (new_c, twiddle1.sin, new_c);
 						cvaddsub (a, b, new_a, new_b);			// a + b, a - b
 						cviaddsubfm (c, d, new_c, twiddle1.sin, new_d);	// c + id, c - id
@@ -3508,8 +3538,8 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 						dest[group_member + 3*stride] = d;
 					}
 					else {			// Apply twiddles
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles2[4*twiddle_idx]);
-						TVDT twiddle2; twidload (twiddle2, &pmdata->twiddles2[4*twiddle_idx+2]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles2[4*twiddle_idx]);
+						TVDT twiddle2; twidload (twiddle2, &pd->twiddles2[4*twiddle_idx+2]);
 						cvrmul   (new_c, twiddle1.sin, new_c);
 						cvaddsub (a, b, new_a, b_in);			// a + b, a - b
 						cviaddsubfm (c, d, new_c, twiddle1.sin, b_in);	// c + id, c - id
@@ -3539,8 +3569,8 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 						dest[group_member + 3*stride] = d;
 					}
 					else {			// Apply twiddles
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles2[4*twiddle_idx]);
-						TVDT twiddle2; twidload (twiddle2, &pmdata->twiddles2[4*twiddle_idx+2]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles2[4*twiddle_idx]);
+						TVDT twiddle2; twidload (twiddle2, &pd->twiddles2[4*twiddle_idx+2]);
 						CVDT new_c;
 						cvrmul   (new_c, twiddle1.sin, a_in);
 						cvaddsub (a, b, a_in, b_in);			// a + b, a - b
@@ -3566,8 +3596,8 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 						dest[group_member + 3*stride] = a;
 					}
 					else {			// Apply twiddles
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles2[4*twiddle_idx]);
-						TVDT twiddle2; twidload (twiddle2, &pmdata->twiddles2[4*twiddle_idx+2]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles2[4*twiddle_idx]);
+						TVDT twiddle2; twidload (twiddle2, &pd->twiddles2[4*twiddle_idx+2]);
 						dest[group_member] = a;
 						twidmulandconjmul (dest[group_member + 1*stride], dest[group_member + 3*stride], a, twiddle1);
 						twidmul           (dest[group_member + 2*stride], a, twiddle2);
@@ -3754,8 +3784,8 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 					// Apply the CONJUGATE of the twiddle
 					else {
 						CVDT	twiddled_b, twiddled_c, twiddled_d;
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles2[4*twiddle_idx]);
-						TVDT twiddle2; twidload (twiddle2, &pmdata->twiddles2[4*twiddle_idx+2]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles2[4*twiddle_idx]);
+						TVDT twiddle2; twidload (twiddle2, &pd->twiddles2[4*twiddle_idx+2]);
 						twidconjmuldelay (twiddled_b, b, twiddle1);
 						twidconjmuldelay (twiddled_c, c, twiddle2);
 						twidmuldelay     (twiddled_d, d, twiddle1);
@@ -3811,8 +3841,8 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 					// Apply the CONJUGATE of the twiddle
 					else {
 						CVDT twiddled_b, twiddled_c, twiddled_d, twiddled_e;
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles2[4*twiddle_idx]);
-						TVDT twiddle2; twidload (twiddle2, &pmdata->twiddles2[4*twiddle_idx+2]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles2[4*twiddle_idx]);
+						TVDT twiddle2; twidload (twiddle2, &pd->twiddles2[4*twiddle_idx+2]);
 						twidconjmul (twiddled_b, b, twiddle1);
 						twidconjmul (twiddled_c, c, twiddle2);
 						twidmuldelay (twiddled_d, d, twiddle2);
@@ -3867,7 +3897,7 @@ else src = dest = (srcarg == 1 ? pd->invec1 : pd->invec2) + blke * pd->pass2_siz
 					// Apply the CONJUGATE of the twiddle
 					else {
 						CVDT twiddled_b, twiddled_c;
-						TVDT twiddle1; twidload (twiddle1, &pmdata->twiddles1[2*twiddle_idx]);
+						TVDT twiddle1; twidload (twiddle1, &pd->twiddles1[2*twiddle_idx]);
 						twidconjmul  (twiddled_b, b, twiddle1);
 						twidmuldelay (twiddled_c, c, twiddle1);
 						cvaddsubfm (b_plus_c, b_minus_c, twiddled_b, twiddle1.sin, twiddled_c);	// b + c, b - c
@@ -3902,8 +3932,11 @@ void fft_line (
 {
 	unsigned int threes_in_fft_size;	// Radix-3's contribution to fft_size
 
-	// Generate twiddles (or use cached twiddles)
-	generate_sincos (pmdata, pd->fft_size);
+	// Generate twiddles (or use cached twiddles).  Twiddles fetched for an earlier line in this polymult call stay valid until the call ends.
+	if (pd->twiddles_size != pd->fft_size) {
+		generate_sincos (pmdata, pd->fft_size, &pd->twiddles1, &pd->twiddles2);
+		pd->twiddles_size = pd->fft_size;
+	}
 
 	// Init some needed items
 	for (pd->powers_of_two = 0; (pd->fft_size & (1ULL << pd->powers_of_two)) == 0; pd->powers_of_two++);	// Count powers of two to see if radix-8 step needed
@@ -4146,6 +4179,7 @@ void polymult_line_preprocess (
 		// Optionally forward FFT the line
 		if (options & POLYMULT_PRE_FFT) {
 			fft_line_pass_data fftd;
+			fftd.twiddles_size = 0;
 			fftd.rwlsd1 = &rwlsd;
 			fftd.rwlsd3 = NULL;
 			fftd.invec1 = invec1;
@@ -4262,6 +4296,9 @@ void polymult_line (
 		rwlsd3[i].streamed_stores = planpart->streamed_stores;		// Optional streaming stores
 		rwlsd3[i].options = options;
 	}
+
+	// No twiddles fetched yet.  fft_line reuses them across this thread's lines while the FFT size stays the same.
+	fftd.twiddles_size = 0;
 
 	// Grab a "line of complex values" from each gwnum coefficient.  Work that data set.  Then move onto remaining lines in the gwnums.
 	while ((line = (int) atomic_fetch_incr (pmdata->helper_counter)) < pmdata->num_lines) {
@@ -4662,6 +4699,9 @@ gwarray polymult_preprocess (		// Returns a plug-in replacement for the input po
 	// Cannot preprocess an already preprocessed poly
 	ASSERTG (!is_preprocessed_poly (invec1));
 
+	// No helper threads are running, so twiddle tables retired by earlier polymults can be freed
+	free_retired_twiddles (pmdata);
+
 	// Adjust sizes due to RLPs.  Calculate sizes assuming no monic ones in data and sizes assuming monic ones are in the data.
 	plan.adjusted_invec1_size = (options & POLYMULT_INVEC1_RLP) ? 2 * invec1_size - 1 : invec1_size;
 	plan.adjusted_invec2_size = (options & POLYMULT_INVEC2_RLP) ? 2 * invec2_size - 1 : invec2_size;
@@ -4916,6 +4956,9 @@ void polymult_several (		// Multiply one poly with several polys
 	invec1_options = options & INVEC1_OPTIONS;
 	global_invec2_options = options & (INVEC2_OPTIONS | OUTVEC_OPTIONS);
 	for (int i = 0; i < num_other_polys; i++) other_polys[i].options |= global_invec2_options;
+
+	// No helper threads are running, so twiddle tables retired by earlier polymults can be freed
+	free_retired_twiddles (pmdata);
 
 	// Use a previously generated plan
 	if (options & POLYMULT_USE_PLAN) {

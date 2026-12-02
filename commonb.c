@@ -10939,7 +10939,7 @@ int generateProofFile (
 	char	proof_hash[33])		/* Returned MD5 hash of the entire proof file */
 {
 	int	proofgen_waits;
-	char	buf[512], filename[SAVE_FILENAME_SIZE], proof_filename[500], tmp_proof_filename[504];
+	char	buf[1100], filename[SAVE_FILENAME_SIZE], proof_filename[500], tmp_proof_filename[504];	/* buf: a message naming two proof filenames */
 
 // Mihai's explanation for how a proof construction works for proof power N:
 //	Hashes must all be derived from the final residue B

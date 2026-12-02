@@ -6932,7 +6932,7 @@ int ecm (
 	double	base_pct_complete, one_relp_pct;
 	int	i;
 	unsigned int memused;
-	char	filename[SAVE_FILENAME_SIZE], ftree_filename[SAVE_FILENAME_SIZE], buf[255], JSONbuf[4000], fft_desc[200];
+	char	filename[SAVE_FILENAME_SIZE], ftree_filename[SAVE_FILENAME_SIZE + 8], buf[255], JSONbuf[4000], fft_desc[200];
 	int	res, stop_reason, delayed_stop_reason, stage, first_iter_msg;
 	int	msglen, continueECM, prpAfterEcmFactor;
 	char	*str, *msg;

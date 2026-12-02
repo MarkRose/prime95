@@ -7309,6 +7309,7 @@ if (w->n == 604) {
 	gwset_safety_margin (&ecmdata.gwdata, IniGetFloat (INI_FILE, "ExtraSafetyMargin", 0.0));
 	gwset_larger_fftlen_count (&ecmdata.gwdata, maxerr_restart_count < 3 ? maxerr_restart_count : 3);
 	gwset_minimum_fftlen (&ecmdata.gwdata, w->minimum_fftlen);
+	gwset_using_polymult (&ecmdata.gwdata);		// Stage 2 may use polymult with this gwdata if it keeps the stage 1 FFT length
 	gwset_use_spin_wait (&ecmdata.gwdata, IniGetInt (INI_FILE, "SpinWait", 0));
 	if (w->n) res = gwsetup (&ecmdata.gwdata, w->k, w->b, w->n, w->c);
 	else res = gwsetup_general_mod_giant (&ecmdata.gwdata, ecmdata.N);
@@ -16206,6 +16207,7 @@ restart:
 	gwset_safety_margin (&pp1data.gwdata, IniGetFloat (INI_FILE, "ExtraSafetyMargin", 0.0));
 	gwset_larger_fftlen_count (&pp1data.gwdata, maxerr_restart_count < 3 ? maxerr_restart_count : 3);
 	gwset_minimum_fftlen (&pp1data.gwdata, w->minimum_fftlen);
+	gwset_using_polymult (&pp1data.gwdata);		// Stage 2 may use polymult with this gwdata if it keeps the stage 1 FFT length
 	gwset_use_spin_wait (&pp1data.gwdata, IniGetInt (INI_FILE, "SpinWait", 0));
 	res = gwsetup (&pp1data.gwdata, w->k, w->b, w->n, w->c);
 	if (res) {

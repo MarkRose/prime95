@@ -5556,6 +5556,7 @@ begin:	factor_found = 0;
 			    read_long (fd, &endpthi, NULL) &&
 			    read_long (fd, &endptlo, NULL) &&
 			    read_footer (fd, w) &&
+			    pass < 16 && bits < 96 &&		// There are 16 passes and factors are below 2^96 (FACHSW holds bits 64-95)
 			    (fachsw < endpthi || (fachsw == endpthi && facmsw < endptlo))) {
 				facdata.asm_data->FACHSW = fachsw;
 				facdata.asm_data->FACMSW = facmsw;
@@ -10432,6 +10433,7 @@ struct prp_state {
 	int	proof_power;		/* PRP proof power (see Mihai's documents) */
 	int	proof_power_mult;	/* Run the proof power multiple times to simulate a higher power */
 	int	hashlen;		/* Size (in bits) of proof hashes.  Must be between 32 and 64 inclusive */
+#define MAX_PROOF_POWER	21		/* Largest proof power generateProofFile can handle */
 	int	isProbablePrime;	/* True is PRP test found a probable prime */
 	int	have_res2048;		/* True if a 2048-bit residue is available */
 	char	residues_filename[500];	/* Filename for the proof interim residues */
@@ -10975,7 +10977,7 @@ int generateProofFile (
 	for ( ; ; ) {
 		int	fd, fdout, rc, i, stop_reason;
 		int64_t	proof_header_size, proof_residues_size, proof_file_size, proof_file_start_offset;
-		uint64_t h[20];
+		uint64_t h[MAX_PROOF_POWER-1];
 		hash256_t rooth, *prevh, thish;
 		gwnum	M;
 		MD5_CTX context;
@@ -11323,6 +11325,42 @@ int prpBookkeepingOK (
 	return (TRUE);
 }
 
+/* Check the state and iteration counters read from a PRP save file.  Save files are written after the PRP loop's state machine */
+/* has run, so the next iteration must pass the loop's "Can't happen" checks and prpBookkeepingOK.  No counter can be past the */
+/* end of the test: about log2(k*b^n) squarings plus (for version 1 proofs) fewer than proof_power_mult << proof_power more. */
+
+int prpSaveFileCountersOK (
+	struct prp_state *ps,
+	struct work_unit *w)
+{
+	double	max_counter = (double) w->n * log2 ((double) w->b) + log2 (w->k) + 64.0 + ldexp ((double) ps->proof_power_mult, ps->proof_power);
+
+	if ((double) ps->counter > max_counter || (double) prpXCounter (ps) > max_counter) return (FALSE);
+	switch (ps->state) {
+	case PRP_STATE_NORMAL:
+	case PRP_STATE_GERB_START_BLOCK:
+	case PRP_STATE_GERB_FINAL_MULT:
+		break;
+	case PRP_STATE_DCHK_PASS1:
+	case PRP_STATE_DCHK_PASS2:
+	case PRP_STATE_GERB_END_BLOCK:
+		if (ps->counter < ps->start_counter || ps->counter >= ps->end_counter) return (FALSE);
+		break;
+	case PRP_STATE_GERB_MID_BLOCK:
+		if (ps->counter < ps->start_counter || ps->counter >= ps->next_mul_counter || ps->next_mul_counter > ps->end_counter) return (FALSE);
+		break;
+	case PRP_STATE_GERB_MID_BLOCK_MULT:
+		if (ps->counter < ps->start_counter || ps->counter + 1 >= ps->end_counter) return (FALSE);
+		break;
+	case PRP_STATE_GERB_END_BLOCK_MULT:
+		if (ps->counter + 1 != ps->end_counter) return (FALSE);
+		break;
+	default:
+		return (FALSE);
+	}
+	return (prpBookkeepingOK (ps, w));
+}
+
 /* Compare a (possibly shifted) gwnum to prp_base^power mod k*b^n+c.  Used to check values that are not protected by error checking. */
 
 int isPRPValBasePower (
@@ -11493,6 +11531,9 @@ int readPRPSaveFile (
 	int	fd;
 	unsigned long savefile_prp_base;
 	uint32_t version, sum, filesum;
+	// Settings chosen before save files are read.  A save file replaces them; restore them if the save file cannot be used.
+	int	entry_error_check_type = ps->error_check_type, entry_proof_power = ps->proof_power, entry_hashlen = ps->hashlen;
+	int	entry_proof_power_mult = ps->proof_power_mult, entry_md5_residues = ps->md5_residues, entry_proof_version = ps->proof_version;
 
 	// Open the save file
 	fd = _open (filename, _O_BINARY | _O_RDONLY);
@@ -11523,8 +11564,9 @@ int readPRPSaveFile (
 		if (ps->two_power_opt) goto err;		// Alternatively we could re-init PRP code with two_power_opt off
 	}
 
-	// Validate save file's PRP base is the desired PRP base
+	// Validate save file's PRP base is the desired PRP base, and the shift count (which is less than n)
 	if (savefile_prp_base != ps->prp_base) goto err;
+	if (ps->units_bit >= w->n) goto err;
 
 	// Read in fields introduced in version 3
 	if (version >= 3) {
@@ -11539,6 +11581,7 @@ int readPRPSaveFile (
 		if (!read_long (fd, &savefile_state, &sum)) goto err;
 		ps->state = savefile_state;
 		if (!read_long (fd, &ps->alt_units_bit, &sum)) goto err;
+		if (ps->alt_units_bit >= w->n) goto err;
 		if (!read_long (fd, &ps->L, &sum)) goto err;
 		if (!read_long (fd, &ps->start_counter, &sum)) goto err;
 		if (!read_long (fd, &ps->next_mul_counter, &sum)) goto err;
@@ -11552,8 +11595,11 @@ int readPRPSaveFile (
 	if (version >= 5) {
 		unsigned long savefile_proof_power, savefile_hashlen, savefile_isProbablePrime, savefile_have_res2048;
 		if (!read_long (fd, &savefile_proof_power, &sum)) goto err;
-		ps->proof_power = savefile_proof_power;
 		if (!read_long (fd, &savefile_hashlen, &sum)) goto err;
+		// Reject proof settings the proof code cannot handle (before they replace the settings used if this file is rejected)
+		if (savefile_proof_power > MAX_PROOF_POWER) goto err;
+		if (savefile_proof_power && (savefile_hashlen < 32 || savefile_hashlen > 64)) goto err;
+		ps->proof_power = savefile_proof_power;
 		ps->hashlen = savefile_hashlen;
 		if (!read_long (fd, &savefile_isProbablePrime, &sum)) goto err;
 		ps->isProbablePrime = savefile_isProbablePrime;
@@ -11571,6 +11617,9 @@ int readPRPSaveFile (
 	if (version >= 6) {
 		unsigned long savefile_proof_power_mult, savefile_md5_residues;
 		if (!read_long (fd, &savefile_proof_power_mult, &sum)) goto err;
+		// The proof code divides the test's squarings by proof_power_mult and computes proof_power_mult << proof_power in an int
+		if (savefile_proof_power_mult < 1 || savefile_proof_power_mult > w->n ||
+		    savefile_proof_power_mult > (unsigned long) (INT_MAX >> ps->proof_power)) goto err;
 		ps->proof_power_mult = savefile_proof_power_mult;
 		if (!read_long (fd, &savefile_md5_residues, &sum)) goto err;
 		ps->md5_residues = savefile_md5_residues;
@@ -11583,6 +11632,7 @@ int readPRPSaveFile (
 	if (version >= 7) {
 		unsigned long savefile_proof_version;
 		if (!read_long (fd, &savefile_proof_version, &sum)) goto err;
+		if (savefile_proof_version != 1 && savefile_proof_version != 2) goto err;
 		ps->proof_version = savefile_proof_version;
 	} else {
 		ps->proof_version = 1;
@@ -11596,6 +11646,10 @@ int readPRPSaveFile (
 		ps->x_iters = prpXCounter (ps);
 		ps->initial_units_bit = PRP_UNKNOWN_SHIFT;
 	}
+
+	// Reject states and iteration counters that a PRP test cannot have written.  The PRP loop checks them after each iteration
+	// and, finding them impossible, restarts from the last save file -- which would be this same save file, forever.
+	if (!prpSaveFileCountersOK (ps, w)) goto err;
 
 	// In version 3, we did not delay the final multiply in calculation of checksum #1.
 	// We must ignore some save files because the version 3 and version 4 states are subtly different.
@@ -11634,6 +11688,12 @@ int readPRPSaveFile (
 	_close (fd);
 	return (TRUE);
 err:	_close (fd);
+	ps->error_check_type = entry_error_check_type;
+	ps->proof_power = entry_proof_power;
+	ps->hashlen = entry_hashlen;
+	ps->proof_power_mult = entry_proof_power_mult;
+	ps->md5_residues = entry_md5_residues;
+	ps->proof_version = entry_proof_version;
 	return (FALSE);
 }
 
@@ -12255,9 +12315,10 @@ begin:	N = exp = NULL;
 				OutputBoth (thread_num, ALLSAVEBAD_MSG);
 				return (0);
 			}
-			/* No save files existed, start from scratch. */
+			/* No save files existed, start from scratch.  Do not use the state of a save file that was rejected. */
 			ps.counter = 0;
 			ps.error_count = 0;
+			ps.state = PRP_STATE_NORMAL;
 			first_iter_msg = FALSE;
 			break;
 		}

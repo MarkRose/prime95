@@ -710,6 +710,28 @@ int map_polyD_to_index (int D)
 
 // Return minimum number of relprimes for a D (same as number of relative primes less than D/2)
 #define map_D_to_numrels(D)	D_data[map_D_to_index(D)].numrels
+
+// Validate prime pairing values read from a save file.  They size and index the stage 2 arrays.  D must be in the D_data table.
+// relp_sets holds three counts followed by that many relp sets.  The totrels relps fill all permanent relp sets but the last,
+// which can be partial (see process_relp_sets).
+bool pairing_save_values_ok (
+	int	D,
+	int	totrels,
+	int	relp,
+	int16_t *relp_sets,
+	uint64_t Dsection,
+	uint64_t numDsections)
+{
+	int	i, numrels;
+	for (i = 0; i < (int) NUM_D; i++) if (D_data[i].D == D) break;
+	if (i == (int) NUM_D) return (FALSE);
+	numrels = D_data[i].numrels;
+	if (relp_sets[0] < 1 || relp_sets[1] < 0 || relp_sets[2] < 0 || 3 + relp_sets[0] + relp_sets[1] + relp_sets[2] > 32) return (FALSE);
+	if (totrels <= (relp_sets[0] - 1) * numrels || totrels > relp_sets[0] * numrels) return (FALSE);
+	if (relp < -1 || relp >= totrels) return (FALSE);
+	if (Dsection >= numDsections) return (FALSE);		// Stage 2 only saves while D sections remain
+	return (TRUE);
+}
 // Return first_missing_prime for a poly D
 #define map_polyD_to_first_missing_prime(D)	poly_D_data[map_polyD_to_index(D)].first_missing_prime
 
@@ -4739,7 +4761,7 @@ bool NAF_dictionary_init (
 	// Allocate the dictionary and gwnums
 	ecmdata->NAF_dictionary = (struct ed *) malloc (ecmdata->NAF_dictionary_size * sizeof (struct ed));
 	if (ecmdata->NAF_dictionary == NULL) return (FALSE);
-	ecmdata->NAF_gwnums = gwalloc_array (&ecmdata->gwdata, 3 * ecmdata->NAF_dictionary_size);
+	ecmdata->NAF_gwnums = gwalloc_array (&ecmdata->gwdata, 3 * (uint64_t) ecmdata->NAF_dictionary_size);
 	if (ecmdata->NAF_gwnums == NULL) return (FALSE);
 	memset (ecmdata->NAF_dictionary, 0, ecmdata->NAF_dictionary_size * sizeof (struct ed));
 	gwnum	*next_available_gwnum = ecmdata->NAF_gwnums;
@@ -6420,6 +6442,8 @@ int ecm_old_restore (			/* For version 25 save files */
 	if (! read_uint64 (fd, &savefile_B, &sum)) goto readerr;
 	if (! read_uint64 (fd, &ecmdata->stage1_prime, &sum)) goto readerr;
 	if (! read_uint64 (fd, &unused64, &sum)) goto readerr;	// C_processed
+	ecmdata->sigma_type = 1;				// Old save files are always Suyama sigma, Montgomery stage 1
+	ecmdata->montg_stage1 = TRUE;
 
 /* Handle the should-never-happen case where we have a save file with a smaller bound #1 than the bound #1 we are presently working on. */
 /* Restart the curve (and curve counts) from scratch. */
@@ -6431,6 +6455,7 @@ int ecm_old_restore (			/* For version 25 save files */
 
 // Convert old state values into new state values.  Restart stage 2 for curves that were in the middle of stage 2. */
 
+	if (state != 0 && state != 1) goto readerr;
 	if (state == 0) {
 		ecmdata->state = ECM_STATE_STAGE1;
 		if (! alloc_xz (ecmdata, &ecmdata->xz)) goto readerr;
@@ -6462,6 +6487,9 @@ int ecm_old_restore (			/* For version 25 save files */
 /* An error occurred.  Cleanup and return FALSE. */
 
 readerr:
+	free_xz (ecmdata, &ecmdata->xz);
+	free (ecmdata->Qx_binary), ecmdata->Qx_binary = NULL;
+	free (ecmdata->gg_binary), ecmdata->gg_binary = NULL;
 	_close (fd);
 	return (FALSE);
 }
@@ -6473,6 +6501,7 @@ int ecm_restore (			/* For version 30.4 and later save files */
 	struct work_unit *w = ecmdata->w;
 	uint32_t version, sum = 0, filesum;
 	uint64_t savefile_B;
+	uint64_t entry_B = ecmdata->B, entry_C = ecmdata->C;	// Restored if this save file cannot be used
 
 /* Open the intermediate file */
 
@@ -6509,6 +6538,12 @@ int ecm_restore (			/* For version 30.4 and later save files */
 		if (! read_uint32 (fd, &tmp, &sum)) goto readerr;
 		ecmdata->montg_stage1 = tmp;
 	}
+	if (ecmdata->state > ECM_STATE_GCD) goto readerr;		// Unknown state
+
+/* Sigma types are 0 (Edwards), 1 (Montgomery), or 3 (GMP-ECM param3, where we only do stage 2) */
+
+	if (ecmdata->sigma_type != 0 && ecmdata->sigma_type != 1 && ecmdata->sigma_type != 3) goto readerr;
+	if (ecmdata->sigma_type == 3 && ecmdata->state <= ECM_STATE_STAGE1) goto readerr;
 
 /* Handle the case where we have a save file with a smaller bound #1 than the bound #1 we are presently working on. */
 /* Restart the curve (and curve counts) from scratch. */
@@ -6517,6 +6552,10 @@ int ecm_restore (			/* For version 30.4 and later save files */
 		OutputStr (ecmdata->thread_num, "ECM save file created with smaller B1 value.  Save file cannot be used.\n");
 		goto readerr;
 	}
+
+/* Bound #2 is never below bound #1 (stage 2 of a GMP-ECM resume file picks bound #2 later) */
+
+	if (w->gmp_ecm_file == NULL && ecmdata->C < savefile_B) goto readerr;
 
 /* Handle the case where we are doing stage 2 only, use the B1 value from the save file */
 
@@ -6537,14 +6576,21 @@ int ecm_restore (			/* For version 30.4 and later save files */
 	else if (ecmdata->state == ECM_STATE_STAGE1) {
 		if (ecmdata->montg_stage1) {
 			if (! read_uint64 (fd, &ecmdata->stage1_prime, &sum)) goto readerr;
+			if (ecmdata->stage1_prime > savefile_B) goto readerr;		// Stage 1 saves are made before passing bound #1
 			if (! alloc_xz (ecmdata, &ecmdata->xz)) goto readerr;
 			if (! read_gwnum (fd, &ecmdata->gwdata, ecmdata->xz.x, &sum)) goto readerr;
 			if (! read_gwnum (fd, &ecmdata->gwdata, ecmdata->xz.z, &sum)) goto readerr;
 		} else {
 			if (! read_uint64 (fd, &ecmdata->stage1_start_prime, &sum)) goto readerr;
+			if (ecmdata->stage1_start_prime > savefile_B) goto readerr;	// Stage 1 saves are made before passing bound #1
 			if (! read_uint32 (fd, &ecmdata->stage1_exp_buffer_size, &sum)) goto readerr;
 			if (! read_uint32 (fd, &ecmdata->stage1_bitnum, &sum)) goto readerr;
 			if (! read_uint32 (fd, &ecmdata->NAF_dictionary_size, &sum)) goto readerr;
+			// The exponent buffer is 1MB to 128MB in 1MB steps (see ECMStage1ExpBufferSize).  Dictionaries smaller than 7 crash.
+			// NAF_dictionary_init allocates 3 gwnums per dictionary entry using an int count.
+			if (ecmdata->stage1_exp_buffer_size < (1 << 20) || ecmdata->stage1_exp_buffer_size > (128 << 20) ||
+			    (ecmdata->stage1_exp_buffer_size & ((1 << 20) - 1))) goto readerr;
+			if (ecmdata->NAF_dictionary_size < 7 || ecmdata->NAF_dictionary_size > INT_MAX / 3) goto readerr;
 			if (! ed_alloc (ecmdata, &ecmdata->dict_start)) goto readerr;
 			if (! read_gwnum (fd, &ecmdata->gwdata, ecmdata->dict_start.x, &sum)) goto readerr;
 			if (! read_gwnum (fd, &ecmdata->gwdata, ecmdata->dict_start.y, &sum)) goto readerr;
@@ -6598,10 +6644,17 @@ int ecm_restore (			/* For version 30.4 and later save files */
 			if (! read_uint64 (fd, &ecmdata->max_pairmap_Dsections, &sum)) goto readerr;
 			if (! read_int32 (fd, &ecmdata->relp, &sum)) goto readerr;
 			if (! read_array (fd, (char *) ecmdata->relp_sets, 32 * sizeof (int16_t), &sum)) goto readerr;
+			if (! pairing_save_values_ok (ecmdata->D, ecmdata->totrels, ecmdata->relp, ecmdata->relp_sets, ecmdata->Dsection, ecmdata->numDsections)) goto readerr;
+			if (ecmdata->TWO_FFT_STAGE2 != 0 && ecmdata->TWO_FFT_STAGE2 != 1) goto readerr;
+			if (ecmdata->pool_type < POOL_3MULT || ecmdata->pool_type > POOL_N_SQUARED) goto readerr;
 			if (! read_uint64 (fd, &ecmdata->pairmap_size, &sum)) goto readerr;
-			ecmdata->pairmap = (uint8_t *) malloc ((size_t) ecmdata->pairmap_size);
-			if (ecmdata->pairmap == NULL) goto readerr;
-			if (! read_array (fd, (char *) ecmdata->pairmap, (size_t) ecmdata->pairmap_size, &sum)) goto readerr;
+			// An empty pairmap means stage 2 stopped while generating the next pairmap.  Leave pairmap NULL so that a new stage 2 plan is made.
+			ecmdata->pairmap = NULL;
+			if (ecmdata->pairmap_size) {
+				ecmdata->pairmap = (uint8_t *) malloc ((size_t) ecmdata->pairmap_size);
+				if (ecmdata->pairmap == NULL) goto readerr;
+				if (! read_array (fd, (char *) ecmdata->pairmap, (size_t) ecmdata->pairmap_size, &sum)) goto readerr;
+			}
 			ecmdata->pairmap_ptr = ecmdata->pairmap;
 			ecmdata->Qx_binary = allocgiant (((int) ecmdata->gwdata.bit_length >> 5) + 10);
 			if (ecmdata->Qx_binary == NULL) goto readerr;
@@ -6641,9 +6694,15 @@ int ecm_restore (			/* For version 30.4 and later save files */
 
 readerr:
 	free_xz (ecmdata, &ecmdata->xz);
+	ed_free (ecmdata, &ecmdata->dict_start);
+	ed_free (ecmdata, &ecmdata->e);
 	free (ecmdata->Qx_binary), ecmdata->Qx_binary = NULL;
 	free (ecmdata->Qz_binary), ecmdata->Qz_binary = NULL;
 	free (ecmdata->gg_binary), ecmdata->gg_binary = NULL;
+	free (ecmdata->pairmap), ecmdata->pairmap = NULL;
+	gwfree (&ecmdata->gwdata, ecmdata->gg), ecmdata->gg = NULL;
+	ecmdata->B = entry_B;
+	ecmdata->C = entry_C;
 	_close (fd);
 err:
 	return (FALSE);
@@ -7614,7 +7673,7 @@ restart1:
 			OutputStr (thread_num, buf);
 			ecm_stage1_memory_usage (thread_num, &ecmdata);
 			if (ecmdata.stage1_bitnum == 0) ed_swap (ecmdata.e, ecmdata.dict_start);
-			NAF_dictionary_init (&ecmdata, &NAF_index, &num_doublings);
+			if (! NAF_dictionary_init (&ecmdata, &NAF_index, &num_doublings)) goto oom;
 			if (ecmdata.factor != NULL) goto bingo;			// Highly unlikely that the modinv in dictionary init found a factor
 
 /* Init variables used in calculating percent complete. */
@@ -8768,6 +8827,7 @@ OutputStr (thread_num, buf); }
 						    ecmdata.C_done, ecmdata.C, ecmdata.max_pairmap_Dsections, &ecmdata.pairmap, &ecmdata.pairmap_size);
 			if (stop_reason) {
 //GW:				is save possible here with no pairmap generated?
+				ecmdata.pairmap_ptr = ecmdata.pairmap;
 				ecm_save (&ecmdata);
 				goto exit;
 			}
@@ -10715,6 +10775,7 @@ int pm1_old_restore (
 /* In stage 2, only B_done is useful.  We cannot continue an old stage 2. */
 /* When done, only B_done and C_done are meaningful. */
 
+	if (state > 3) goto readerr;			// Unknown state
 	if (state == 3) {				// PM1_STATE_STAGE0
 		pm1data->state = PM1_STATE_STAGE0;
 		pm1data->interim_B = B;
@@ -10769,6 +10830,8 @@ int pm1_old_restore (
 
 readerr:
 	_close (fd);
+	gwfree (&pm1data->gwdata, pm1data->x), pm1data->x = NULL;
+	gwfree (&pm1data->gwdata, pm1data->gg), pm1data->gg = NULL;
 	return (FALSE);
 }
 
@@ -10797,6 +10860,7 @@ int pm1_restore (			/* For version 30.4 and later save files */
 /* Read the first part of the save file */
 
 	if (! read_int (fd, &pm1data->state, &sum)) goto readerr;
+	if (pm1data->state < PM1_STATE_STAGE0 || pm1data->state > PM1_STATE_DONE) goto readerr;	// Unknown state
 
 /* Read state dependent data */
 
@@ -10858,10 +10922,16 @@ int pm1_restore (			/* For version 30.4 and later save files */
 			if (! read_uint64 (fd, &pm1data->max_pairmap_Dsections, &sum)) goto readerr;
 			if (! read_int (fd, &pm1data->relp, &sum)) goto readerr;
 			if (! read_array (fd, (char *) pm1data->relp_sets, 32 * sizeof (int16_t), &sum)) goto readerr;
+			if (! pairing_save_values_ok (pm1data->D, pm1data->totrels, pm1data->relp, pm1data->relp_sets, pm1data->Dsection, pm1data->numDsections)) goto readerr;
+			if (pm1data->numrels != map_D_to_numrels (pm1data->D)) goto readerr;
 			if (! read_uint64 (fd, &pm1data->pairmap_size, &sum)) goto readerr;
-			pm1data->pairmap = (uint8_t *) malloc ((size_t) pm1data->pairmap_size);
-			if (pm1data->pairmap == NULL) goto readerr;
-			if (! read_array (fd, (char *) pm1data->pairmap, (size_t) pm1data->pairmap_size, &sum)) goto readerr;
+			// An empty pairmap means stage 2 stopped while generating the next pairmap.  Leave pairmap NULL so that a new stage 2 plan is made.
+			pm1data->pairmap = NULL;
+			if (pm1data->pairmap_size) {
+				pm1data->pairmap = (uint8_t *) malloc ((size_t) pm1data->pairmap_size);
+				if (pm1data->pairmap == NULL) goto readerr;
+				if (! read_array (fd, (char *) pm1data->pairmap, (size_t) pm1data->pairmap_size, &sum)) goto readerr;
+			}
 			pm1data->pairmap_ptr = pm1data->pairmap;
 		} else {
 			if (version <= 7) {		// Version 30.8 did not write this field (a bug).  Compute it assuming stage 2 was no
@@ -10888,6 +10958,7 @@ int pm1_restore (			/* For version 30.4 and later save files */
 		int	have_x;
 		if (version == 4) have_x = TRUE;				// 30.4 save files
 		else if (! read_int (fd, &have_x, &sum)) goto readerr;		// 30.7 save files
+		if (! have_x && pm1data->state <= PM1_STATE_MIDSTAGE) goto readerr;	// Stage 1 and stage 2 init need x
 		if (have_x) {
 			pm1data->x_binary = allocgiant (((int) pm1data->gwdata.bit_length >> 5) + 10);
 			if (pm1data->x_binary == NULL) goto readerr;
@@ -10940,6 +11011,7 @@ readerr:
 	gwfree (&pm1data->gwdata, pm1data->x), pm1data->x = NULL;
 	free (pm1data->invx_binary), pm1data->invx_binary = NULL;
 	free (pm1data->gg_binary), pm1data->gg_binary = NULL;
+	free (pm1data->pairmap), pm1data->pairmap = NULL;
 err:
 	return (FALSE);
 }
@@ -11910,6 +11982,11 @@ restart:
 /* Handle stage 1 save files.  If the save file that had a higher B1 target then we can reduce the target B1 to the desired B1. */
 
 		if (pm1data.state == PM1_STATE_STAGE1) {
+			if (pm1data.B < pm1data.B_done) {
+				pm1data.B = pm1data.B_done;
+				sprintf (buf, "Ignoring suggested B1 value, using B1=%" PRIu64 " from the save file\n", pm1data.B);
+				OutputStr (thread_num, buf);
+			}
 			if (pm1data.interim_B > pm1data.B) pm1data.interim_B = pm1data.B;
 			goto restart1;
 		}
@@ -13048,6 +13125,7 @@ OutputStr (thread_num, buf); }
 						    pm1data.C_done, pm1data.C, pm1data.max_pairmap_Dsections, &pm1data.pairmap, &pm1data.pairmap_size);
 			if (stop_reason) {
 //GW:				is save possible here with no pairmap generated?
+				pm1data.pairmap_ptr = pm1data.pairmap;
 				pm1_save (&pm1data);
 				goto exit;
 			}
@@ -13123,6 +13201,9 @@ OutputStr (thread_num, buf); }
 	for (i = 0; i < pm1data.totrels; i++) gwfree (&pm1data.gwdata, pm1data.nQx[i]);
 	free (pm1data.nQx), pm1data.nQx = NULL;
 	free (pm1data.pairmap), pm1data.pairmap = NULL;
+	gwfree (&pm1data.gwdata, pm1data.V), pm1data.V = NULL;
+	gwfree (&pm1data.gwdata, pm1data.Vn), pm1data.Vn = NULL;
+	gwfree (&pm1data.gwdata, pm1data.Vn1), pm1data.Vn1 = NULL;
 
 /* Check for the rare cases where we need to do even more stage 2.  This happens when continuing a save file in the middle of stage 2 and */
 /* the save file's target bound #2 is smaller than our target bound #2. */
@@ -14787,6 +14868,7 @@ int pp1_restore (
 /* Read the first part of the save file */
 
 	if (! read_int (fd, &pp1data->state, &sum)) goto readerr;
+	if (pp1data->state < PP1_STATE_STAGE1 || pp1data->state > PP1_STATE_DONE) goto readerr;	// Unknown state
 	if (! read_int (fd, &numerator, &sum)) goto readerr;
 	if (! read_int (fd, &denominator, &sum)) goto readerr;
 	if (numerator != pp1data->numerator || denominator != pp1data->denominator) {
@@ -14803,6 +14885,7 @@ int pp1_restore (
 		if (! read_uint64 (fd, &pp1data->B_done, &sum)) goto readerr;
 		if (! read_uint64 (fd, &pp1data->interim_B, &sum)) goto readerr;
 		if (! read_uint64 (fd, &pp1data->stage1_prime, &sum)) goto readerr;
+		if (pp1data->stage1_prime > pp1data->interim_B) goto readerr;	// Stage 1 saves are made before passing bound #1
 	}
 
 	else if (pp1data->state == PP1_STATE_MIDSTAGE) {
@@ -14858,10 +14941,15 @@ int pp1_restore (
 			if (! read_uint64 (fd, &pp1data->max_pairmap_Dsections, &sum)) goto readerr;
 			if (! read_int (fd, &pp1data->relp, &sum)) goto readerr;
 			if (! read_array (fd, (char *) pp1data->relp_sets, 32 * sizeof (int16_t), &sum)) goto readerr;
+			if (! pairing_save_values_ok (pp1data->D, pp1data->totrels, pp1data->relp, pp1data->relp_sets, pp1data->Dsection, pp1data->numDsections)) goto readerr;
 			if (! read_uint64 (fd, &pp1data->pairmap_size, &sum)) goto readerr;
-			pp1data->pairmap = (uint8_t *) malloc ((size_t) pp1data->pairmap_size);
-			if (pp1data->pairmap == NULL) goto readerr;
-			if (! read_array (fd, (char *) pp1data->pairmap, (size_t) pp1data->pairmap_size, &sum)) goto readerr;
+			// An empty pairmap means stage 2 stopped while generating the next pairmap.  Leave pairmap NULL so that a new stage 2 plan is made.
+			pp1data->pairmap = NULL;
+			if (pp1data->pairmap_size) {
+				pp1data->pairmap = (uint8_t *) malloc ((size_t) pp1data->pairmap_size);
+				if (pp1data->pairmap == NULL) goto readerr;
+				if (! read_array (fd, (char *) pp1data->pairmap, (size_t) pp1data->pairmap_size, &sum)) goto readerr;
+			}
 			pp1data->pairmap_ptr = pp1data->pairmap;
 		}
 	}
@@ -14921,6 +15009,7 @@ bad_nth_run:
 readerr:
 	_close (fd);
 	gwfree (&pp1data->gwdata, pp1data->gg), pp1data->gg = NULL;
+	free (pp1data->pairmap), pp1data->pairmap = NULL;
 err:
 	return (FALSE);
 }
@@ -17157,6 +17246,7 @@ OutputStr (thread_num, buf); }
 						    pp1data.C_done, pp1data.C, pp1data.max_pairmap_Dsections, &pp1data.pairmap, &pp1data.pairmap_size);
 			if (stop_reason) {
 //GW:				is save possible here with no pairmap generated?
+				pp1data.pairmap_ptr = pp1data.pairmap;
 				pp1_save (&pp1data);
 				goto exit;
 			}

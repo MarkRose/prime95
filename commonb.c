@@ -12112,7 +12112,7 @@ begin:	N = exp = NULL;
 	res = gwsetup (&gwdata, w->k, w->b, w->n, w->c);
 
 /* The PRP base is passed to gwnum as the maximum mul-by-const.  For some small numbers no FFT can handle a large base. */
-/* If the default mul-by-const would work, the base is the problem.  Skip the work unit or fall back to base 3. */
+/* If the default mul-by-const would work, the base is the problem.  Print an error message and skip the work unit. */
 
 	if (res && res != GWERROR_TOO_SMALL && ps.prp_base > 3) {
 		gwhandle test_gwdata;
@@ -12125,15 +12125,11 @@ begin:	N = exp = NULL;
 		if (test_res == 0) {
 			gw_as_string (string_rep, w->k, w->b, w->n, w->c);
 			gwdone (&gwdata);
-			if (w->prp_base) {
-				sprintf (buf, "PRP base %u is too large for the FFT code to handle on %s.  Skipping this work unit.\n", ps.prp_base, string_rep);
-				OutputBoth (thread_num, buf);
-				return (STOP_WORK_UNIT_COMPLETE);
-			}
-			sprintf (buf, "PRPBase=%u is too large for the FFT code to handle on %s.  Using PRP base 3.\n", ps.prp_base, string_rep);
+			sprintf (buf, w->prp_base ? "PRP base %u is too large for the FFT code to handle on %s.  Skipping this work unit.\n" :
+						    "PRPBase=%u is too large for the FFT code to handle on %s.  Skipping this work unit.\n",
+				 ps.prp_base, string_rep);
 			OutputBoth (thread_num, buf);
-			ps.prp_base = 3;
-			goto begin;
+			return (STOP_WORK_UNIT_COMPLETE);
 		}
 	}
 
